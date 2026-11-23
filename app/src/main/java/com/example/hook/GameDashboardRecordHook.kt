@@ -3,10 +3,11 @@ package com.example.hook
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
+import android.content.ComponentName
 import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -77,18 +78,18 @@ object GameDashboardRecordHook {
 
             module.hook(onCreateMethod).intercept { chain ->
                 val activity = chain.thisObject as? Activity
+                var matchedTrampoline = false
                 try {
                     if (activity != null && PolicyCache.isGameDashboardFixEnabled()) {
-                        DualTrackLogger.attachContext(activity)
                         val rawCallingPkg = safeOriginalCallingPackage(activity)
-                        if (shouldFallbackToGms(activity, rawCallingPkg)) {
+                        if (isConfirmedGameSessionTrampoline(activity, rawCallingPkg)) {
+                            matchedTrampoline = true
+                            DualTrackLogger.attachContext(activity)
                             activeTrampolineActivity.set(activity)
                             syncActivityFieldsToGms(activity, resolvedInfo = null)
-                        }
-                        if (PolicyCache.isGameDashboardAutoConfirmEnabled() &&
-                            isStrictGameDashboardLaunch(activity, rawCallingPkg)
-                        ) {
-                            pendingAutoConfirmActivity.set(activity)
+                            if (PolicyCache.isGameDashboardAutoConfirmEnabled()) {
+                                pendingAutoConfirmActivity.set(activity)
+                            }
                         }
                     }
                 } catch (t: Throwable) {
@@ -102,33 +103,37 @@ object GameDashboardRecordHook {
 
                 try {
                     val result = chain.proceed()
-                    try {
-                        val active = activeTrampolineActivity.get()
-                        if (active != null && active === activity) {
-                            ensureGmsUidConsistency(active)
-                        }
+                    if (matchedTrampoline) {
+                        try {
+                            val active = activeTrampolineActivity.get()
+                            if (active != null && active === activity) {
+                                ensureGmsUidConsistency(active)
+                            }
 
-                        val autoConfirmTarget = pendingAutoConfirmActivity.get()
-                        if (autoConfirmTarget != null &&
-                            autoConfirmTarget === activity &&
-                            !autoConfirmTarget.isFinishing &&
-                            !autoConfirmTarget.isDestroyed &&
-                            PolicyCache.isGameDashboardAutoConfirmEnabled()
-                        ) {
-                            scheduleAutoConfirmFlow(autoConfirmTarget)
+                            val autoConfirmTarget = pendingAutoConfirmActivity.get()
+                            if (autoConfirmTarget != null &&
+                                autoConfirmTarget === activity &&
+                                !autoConfirmTarget.isFinishing &&
+                                !autoConfirmTarget.isDestroyed &&
+                                PolicyCache.isGameDashboardAutoConfirmEnabled()
+                            ) {
+                                scheduleAutoConfirmFlow(autoConfirmTarget)
+                            }
+                        } catch (t: Throwable) {
+                            DualTrackLogger.logError(
+                                PolicyConstants.SCOPE_SYSTEMUI,
+                                TAG,
+                                "onCreate_after",
+                                t,
+                            )
                         }
-                    } catch (t: Throwable) {
-                        DualTrackLogger.logError(
-                            PolicyConstants.SCOPE_SYSTEMUI,
-                            TAG,
-                            "onCreate_after",
-                            t,
-                        )
                     }
                     result
                 } finally {
-                    activeTrampolineActivity.remove()
-                    pendingAutoConfirmActivity.remove()
+                    if (matchedTrampoline) {
+                        activeTrampolineActivity.remove()
+                        pendingAutoConfirmActivity.remove()
+                    }
                 }
             }
 
@@ -142,7 +147,7 @@ object GameDashboardRecordHook {
                     }
                     try {
                         val original = originalResult as? String
-                        if (original.isNullOrBlank() || original == "android" || original != GMS_PACKAGE) {
+                        if (original.isNullOrBlank()) {
                             syncActivityFieldsToGms(active, resolvedInfo = null)
                             DualTrackLogger.logHit(
                                 scope = PolicyConstants.SCOPE_SYSTEMUI,
@@ -175,9 +180,13 @@ object GameDashboardRecordHook {
     }
 
     /**
-     * Strict security gate for auto-confirming entire-screen MediaProjection.
-     * Rejects EVERY third-party calling package and third-party referrer unconditionally,
-     * and requires explicit GMS Game Dashboard / GameSessionTrampolineActivity evidence.
+     * Strict gate for BOTH the GMS callingPackage fallback and optional auto-confirm flow.
+     *
+     * Requires ALL of:
+     * 1. `rawCallingPackage` is strictly null or blank (never touches SystemUI ScreenRecord,
+     *    third-party apps, or any normal MediaProjection launch with a valid callingPackage).
+     * 2. No SystemUI / ScreenRecord or third-party referrer traits are present.
+     * 3. Explicit `GameSessionTrampoline` trait exists in callingActivity, referrer, or Intent.
      */
     internal fun matchesStrictGameDashboardTrigger(
         rawCallingPackage: String?,
@@ -185,9 +194,10 @@ object GameDashboardRecordHook {
         referrerHost: String?,
         intentExtraKeys: Collection<String>,
         intentStringValues: Collection<String> = emptyList(),
+        referrerString: String? = null,
+        intentAction: String? = null,
     ): Boolean {
-        val caller = rawCallingPackage?.trim().orEmpty()
-        if (caller.isNotEmpty() && caller != GMS_PACKAGE && caller != "android") {
+        if (!rawCallingPackage.isNullOrBlank()) {
             return false
         }
 
@@ -196,31 +206,26 @@ object GameDashboardRecordHook {
             return false
         }
 
-        if (caller == GMS_PACKAGE || refHost == GMS_PACKAGE) {
-            return true
-        }
-
         val callingCls = callingActivityClassName.orEmpty()
-        if (callingCls.contains("GameSessionTrampoline", ignoreCase = true) ||
-            callingCls.contains("GameDashboard", ignoreCase = true)
+        val refStr = referrerString.orEmpty()
+        val actionStr = intentAction.orEmpty()
+
+        // Explicitly reject SystemUI native ScreenRecord or any SystemUI-originated traits
+        if (containsExcludedScreenRecordTrait(callingCls) ||
+            containsExcludedScreenRecordTrait(refStr) ||
+            containsExcludedScreenRecordTrait(actionStr) ||
+            intentExtraKeys.any { containsExcludedScreenRecordTrait(it) } ||
+            intentStringValues.any { containsExcludedScreenRecordTrait(it) }
         ) {
-            return true
+            return false
         }
 
-        if (intentExtraKeys.any { key ->
-                key.contains("game", ignoreCase = true) ||
-                    key.contains("GameSessionTrampoline", ignoreCase = true) ||
-                    key.contains("GameDashboard", ignoreCase = true)
-            }
-        ) {
-            return true
-        }
-
-        if (intentStringValues.any { value ->
-                value == GMS_PACKAGE ||
-                    value.contains("GameSessionTrampoline", ignoreCase = true) ||
-                    value.contains("GameDashboard", ignoreCase = true)
-            }
+        // Require explicit GameSessionTrampoline trait
+        if (containsGameSessionTrampolineTrait(callingCls) ||
+            containsGameSessionTrampolineTrait(refStr) ||
+            containsGameSessionTrampolineTrait(actionStr) ||
+            intentExtraKeys.any { containsGameSessionTrampolineTrait(it) } ||
+            intentStringValues.any { containsGameSessionTrampolineTrait(it) }
         ) {
             return true
         }
@@ -228,13 +233,27 @@ object GameDashboardRecordHook {
         return false
     }
 
-    private fun isStrictGameDashboardLaunch(activity: Activity, rawCallingPkg: String?): Boolean {
+    private fun containsGameSessionTrampolineTrait(value: String): Boolean {
+        if (value.isEmpty()) return false
+        return value.contains("GameSessionTrampoline", ignoreCase = true)
+    }
+
+    private fun containsExcludedScreenRecordTrait(value: String): Boolean {
+        if (value.isEmpty()) return false
+        return value.contains("ScreenRecord", ignoreCase = true) ||
+            value.contains(PolicyConstants.SCOPE_SYSTEMUI, ignoreCase = true)
+    }
+
+    private fun isConfirmedGameSessionTrampoline(activity: Activity, rawCallingPkg: String?): Boolean {
+        if (!rawCallingPkg.isNullOrBlank()) return false
         return try {
-            val referrerHost = try {
-                activity.referrer?.host
+            val referrerUri = try {
+                activity.referrer
             } catch (_: Throwable) {
                 null
             }
+            val referrerHost = referrerUri?.host
+            val referrerString = referrerUri?.toString()
             val callingClass = activity.callingActivity?.className
             val intent: Intent? = activity.intent
             val extraKeys = ArrayList<String>()
@@ -246,8 +265,15 @@ object GameDashboardRecordHook {
                     try {
                         @Suppress("DEPRECATION")
                         val rawVal = extras.get(key)
-                        if (rawVal is CharSequence) {
-                            extraStringValues.add(rawVal.toString())
+                        when (rawVal) {
+                            is CharSequence -> extraStringValues.add(rawVal.toString())
+                            is ComponentName -> extraStringValues.add(rawVal.flattenToString())
+                            is Intent -> {
+                                rawVal.component?.flattenToString()?.let { extraStringValues.add(it) }
+                                rawVal.action?.let { extraStringValues.add(it) }
+                                rawVal.`package`?.let { extraStringValues.add(it) }
+                            }
+                            is Uri -> extraStringValues.add(rawVal.toString())
                         }
                     } catch (_: Throwable) {
                         // Ignore unparcelable system extras
@@ -260,6 +286,8 @@ object GameDashboardRecordHook {
                 referrerHost = referrerHost,
                 intentExtraKeys = extraKeys,
                 intentStringValues = extraStringValues,
+                referrerString = referrerString,
+                intentAction = intent?.action,
             )
         } catch (_: Throwable) {
             false
@@ -666,49 +694,6 @@ object GameDashboardRecordHook {
         } catch (_: Throwable) {
             null
         }
-    }
-
-    private fun shouldFallbackToGms(activity: Activity, callingPkg: String?): Boolean {
-        if (!callingPkg.isNullOrBlank() && callingPkg != "android") {
-            val resolvable = try {
-                activity.packageManager.getApplicationInfo(callingPkg, 0)
-                true
-            } catch (_: PackageManager.NameNotFoundException) {
-                false
-            }
-            if (resolvable) return false
-        }
-        return looksLikeGameDashboardTrampoline(activity)
-    }
-
-    private fun looksLikeGameDashboardTrampoline(activity: Activity): Boolean {
-        val intent: Intent? = activity.intent
-        val referrerHost = try {
-            activity.referrer?.host
-        } catch (_: Throwable) {
-            null
-        }
-        if (referrerHost == "android" || referrerHost == GMS_PACKAGE) {
-            return true
-        }
-        val callingClass = activity.callingActivity?.className.orEmpty()
-        if (callingClass.contains("GameSessionTrampoline", ignoreCase = true) ||
-            callingClass.contains("GameDashboard", ignoreCase = true)
-        ) {
-            return true
-        }
-        val extras = intent?.extras
-        if (extras != null) {
-            for (key in extras.keySet()) {
-                if (key.contains("game", ignoreCase = true) ||
-                    key.contains("MEDIA_PROJECTION", ignoreCase = true) ||
-                    key.contains("USER_REVIEW_GRANTED_CONSENT", ignoreCase = true)
-                ) {
-                    return true
-                }
-            }
-        }
-        return safeOriginalCallingPackage(activity).isNullOrBlank()
     }
 
     private fun ensureGmsUidConsistency(activity: Activity) {

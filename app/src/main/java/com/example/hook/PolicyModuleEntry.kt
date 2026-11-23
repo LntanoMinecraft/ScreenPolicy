@@ -179,19 +179,7 @@ class PolicyModuleEntry : XposedModule() {
                 try {
                     PolicyCache.init(module, PolicyConstants.SCOPE_SYSTEMUI)
                     runIsolated(PolicyConstants.SCOPE_SYSTEMUI, PolicyConstants.HOOK_GAME_DASHBOARD) {
-                        val (gdOk, gdDetail) = GameDashboardRecordHook.install(module, classLoader)
-                        val (_, audioCfgDetail) = try {
-                            SystemUiAudioCaptureHook.install(module, classLoader)
-                        } catch (t: Throwable) {
-                            DualTrackLogger.logError(
-                                PolicyConstants.SCOPE_SYSTEMUI,
-                                "SystemUiAudioCfg",
-                                "mount_crash",
-                                t,
-                            )
-                            false to "AudioCaptureCfg:${t.javaClass.simpleName}"
-                        }
-                        gdOk to "$gdDetail, $audioCfgDetail"
+                        GameDashboardRecordHook.install(module, classLoader)
                     }
                     val elapsedMs = (SystemClock.elapsedRealtime() - mountStartMs).coerceAtLeast(0L)
                     DualTrackLogger.recordStartupSummary(

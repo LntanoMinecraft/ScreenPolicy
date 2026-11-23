@@ -511,26 +511,25 @@ object AudioCaptureHook {
         val targets = selectAudioServiceSetModeMethods(audioServiceClass)
         var count = 0
         for (method in targets) {
-            // Lightweight listener: do NOT deoptimize AudioService.setMode.
+            // Pure observation listener: never deoptimize, never modify args, never block chain.proceed().
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
-                if (PolicyCache.audioPkgs.isEmpty()) {
-                    return@intercept result
-                }
                 try {
-                    val args = chain.args
-                    if (args.isNotEmpty() && args[0] is Int) {
-                        val mode = args[0] as Int
-                        if (shouldTriggerFlushForAudioMode(mode, hasAudioAllowlist = true)) {
-                            scheduleCoalescedRefresh(
-                                classLoader = capturedSystemClassLoader ?: classLoader,
-                                delayMs = 200L,
-                                reason = "setMode_$mode",
-                            )
+                    if (PolicyCache.audioPkgs.isNotEmpty()) {
+                        val args = chain.args
+                        if (args.isNotEmpty() && args[0] is Int) {
+                            val mode = args[0] as Int
+                            if (shouldTriggerFlushForAudioMode(mode, hasAudioAllowlist = true)) {
+                                scheduleCoalescedRefresh(
+                                    classLoader = capturedSystemClassLoader ?: classLoader,
+                                    delayMs = 200L,
+                                    reason = "setMode_$mode",
+                                )
+                            }
                         }
                     }
                 } catch (_: Throwable) {
-                    // Never disrupt AudioService.setMode
+                    // Swallow all exceptions so AudioService.setMode is completely unaffected
                 }
                 result
             }

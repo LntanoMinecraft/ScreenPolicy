@@ -195,16 +195,11 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `strict game dashboard auto-confirm gate allows GMS trampoline and rejects third-party apps`() {
-        // Genuine GMS Game Dashboard launches must match
-        assertTrue(
-            com.example.hook.GameDashboardRecordHook.matchesStrictGameDashboardTrigger(
-                rawCallingPackage = "com.google.android.gms",
-                callingActivityClassName = "com.google.android.gms.games.GameSessionTrampolineActivity",
-                referrerHost = "com.google.android.gms",
-                intentExtraKeys = emptyList(),
-            )
-        )
+    fun `strict game dashboard trampoline gate requires null callingPackage plus GameSessionTrampoline trait and never interferes with ScreenRecord`() {
+        // Default configuration MUST keep autoConfirmGameDashboardRecord disabled
+        assertFalse(GlobalPolicyConfig().autoConfirmGameDashboardRecord)
+
+        // Genuine GameSessionTrampoline launches with null/blank callingPackage must match
         assertTrue(
             com.example.hook.GameDashboardRecordHook.matchesStrictGameDashboardTrigger(
                 rawCallingPackage = null,
@@ -215,20 +210,55 @@ class ExampleRobolectricTest {
         )
         assertTrue(
             com.example.hook.GameDashboardRecordHook.matchesStrictGameDashboardTrigger(
-                rawCallingPackage = "android",
+                rawCallingPackage = "",
                 callingActivityClassName = null,
+                referrerHost = "com.google.android.gms",
+                intentExtraKeys = emptyList(),
+                intentStringValues = listOf("com.android.server.app.GameSessionTrampolineActivity"),
+            )
+        )
+
+        // SystemUI native ScreenRecord MUST ALWAYS be rejected (even when callingPackage is null)
+        assertFalse(
+            com.example.hook.GameDashboardRecordHook.matchesStrictGameDashboardTrigger(
+                rawCallingPackage = "com.android.systemui",
+                callingActivityClassName = "com.android.systemui.screenrecord.ScreenRecordDialogDelegate",
+                referrerHost = "com.android.systemui",
+                intentExtraKeys = listOf("EXTRA_MEDIA_PROJECTION"),
+            )
+        )
+        assertFalse(
+            com.example.hook.GameDashboardRecordHook.matchesStrictGameDashboardTrigger(
+                rawCallingPackage = null,
+                callingActivityClassName = "com.android.systemui.screenrecord.ScreenRecordDialogDelegate",
+                referrerHost = "android",
+                intentExtraKeys = listOf("GameSessionTrampoline"),
+            )
+        )
+        assertFalse(
+            com.example.hook.GameDashboardRecordHook.matchesStrictGameDashboardTrigger(
+                rawCallingPackage = null,
+                callingActivityClassName = null,
+                referrerHost = "com.android.systemui",
+                intentExtraKeys = listOf("GameSessionTrampoline"),
+            )
+        )
+
+        // Any launch with a non-empty callingPackage MUST be rejected (no interference with normal MediaProjection)
+        assertFalse(
+            com.example.hook.GameDashboardRecordHook.matchesStrictGameDashboardTrigger(
+                rawCallingPackage = "com.google.android.gms",
+                callingActivityClassName = "com.google.android.gms.games.GameSessionTrampolineActivity",
                 referrerHost = "com.google.android.gms",
                 intentExtraKeys = emptyList(),
             )
         )
-
-        // Third-party apps must ALWAYS be rejected — even if they spoof extras or activity names
         assertFalse(
             com.example.hook.GameDashboardRecordHook.matchesStrictGameDashboardTrigger(
                 rawCallingPackage = "com.thirdparty.recorder",
                 callingActivityClassName = "com.google.android.gms.games.GameSessionTrampolineActivity",
                 referrerHost = "com.google.android.gms",
-                intentExtraKeys = listOf("game_dashboard_record"),
+                intentExtraKeys = listOf("GameSessionTrampoline"),
                 intentStringValues = listOf("com.google.android.gms"),
             )
         )
@@ -237,16 +267,16 @@ class ExampleRobolectricTest {
                 rawCallingPackage = null,
                 callingActivityClassName = null,
                 referrerHost = "com.evil.spyware",
-                intentExtraKeys = listOf("game_session"),
+                intentExtraKeys = listOf("GameSessionTrampoline"),
             )
         )
-        // Generic anonymous MediaProjection launch without GMS/Game Dashboard traits must be rejected
+        // Generic anonymous MediaProjection launch without explicit GameSessionTrampoline trait must be rejected
         assertFalse(
             com.example.hook.GameDashboardRecordHook.matchesStrictGameDashboardTrigger(
                 rawCallingPackage = null,
                 callingActivityClassName = null,
                 referrerHost = "android",
-                intentExtraKeys = listOf("EXTRA_MEDIA_PROJECTION"),
+                intentExtraKeys = listOf("EXTRA_MEDIA_PROJECTION", "USER_REVIEW_GRANTED_CONSENT"),
             )
         )
     }
@@ -595,7 +625,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `voice communication mode trigger and SystemUI AudioPlaybackCaptureConfiguration enrichment work safely`() {
+    fun `audio service setMode observer triggers async cache flush only for communication and normal modes`() {
         // 1. AudioService.setMode triggers async cache flush ONLY for MODE_IN_COMMUNICATION (3) and MODE_NORMAL (0)
         assertTrue(
             com.example.hook.AudioCaptureHook.shouldTriggerFlushForAudioMode(
@@ -639,12 +669,5 @@ class ExampleRobolectricTest {
         )
         assertEquals(1, modeMethods.size)
         assertEquals(Int::class.javaPrimitiveType, modeMethods.first().parameterTypes[0])
-
-        // 3. SystemUiAudioCaptureHook enriches AudioPlaybackCaptureConfiguration.Builder safely
-        // Verify USAGE_MEDIA, USAGE_GAME, USAGE_UNKNOWN constants & silent degradation when reflection handles are null
-        assertEquals(1, android.media.AudioAttributes.USAGE_MEDIA)
-        assertEquals(14, android.media.AudioAttributes.USAGE_GAME)
-        assertEquals(0, android.media.AudioAttributes.USAGE_UNKNOWN)
-        assertEquals(2, android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
     }
 }
