@@ -58,10 +58,19 @@ object GameDashboardRecordHook {
     private val activeTrampolineActivity = ThreadLocal<Activity?>()
     private val pendingAutoConfirmActivity = ThreadLocal<Activity?>()
 
+    @Volatile
+    private var cachedPackageNameField: Field? = null
+
+    @Volatile
+    private var cachedUidField: Field? = null
+
     fun install(module: XposedModule, classLoader: ClassLoader): Pair<Boolean, String> {
         return try {
             val activityClass = HookReflect.findClassOrNull(CLASS_MP_PERMISSION_ACTIVITY, classLoader)
                 ?: return false to "Class not found: $CLASS_MP_PERMISSION_ACTIVITY"
+
+            cachedPackageNameField = HookReflect.findFieldOrNull(activityClass, "mPackageName")
+            cachedUidField = HookReflect.findFieldOrNull(activityClass, "mUid")
 
             val onCreateMethod = findExactOnCreate(activityClass)
                 ?: return false to "onCreate(Bundle) not found in $CLASS_MP_PERMISSION_ACTIVITY"
@@ -704,7 +713,7 @@ object GameDashboardRecordHook {
 
     private fun ensureGmsUidConsistency(activity: Activity) {
         try {
-            val pkgField = HookReflect.findFieldOrNull(activity.javaClass, "mPackageName") ?: return
+            val pkgField = cachedPackageNameField ?: return
             val currentPkg = pkgField.get(activity) as? String
             if (currentPkg == GMS_PACKAGE) {
                 syncActivityFieldsToGms(activity, resolvedInfo = null)
@@ -716,11 +725,11 @@ object GameDashboardRecordHook {
     private fun syncActivityFieldsToGms(activity: Activity, resolvedInfo: ApplicationInfo?) {
         try {
             val gmsInfo = resolvedInfo ?: activity.packageManager.getApplicationInfo(GMS_PACKAGE, 0)
-            val pkgField = HookReflect.findFieldOrNull(activity.javaClass, "mPackageName")
+            val pkgField = cachedPackageNameField
             if (pkgField != null) {
                 pkgField.set(activity, GMS_PACKAGE)
             }
-            val uidField = HookReflect.findFieldOrNull(activity.javaClass, "mUid")
+            val uidField = cachedUidField
             if (uidField != null &&
                 (uidField.type == Int::class.javaPrimitiveType || uidField.type == Int::class.javaObjectType)
             ) {

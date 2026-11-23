@@ -1,6 +1,8 @@
 package com.example.hook
 
+import android.app.Application
 import android.content.pm.ApplicationInfo
+import android.media.AudioManager
 import android.os.Binder
 import com.example.data.PolicyConstants
 import io.github.libxposed.api.XposedModule
@@ -14,25 +16,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Android 17 (API 37) system_server hook for internal audio playback capture (allowAudioCapture).
  *
- * Completely independent of allowScreenshot / allowScreenRecord so enabling allowAudioCapture
- * alone works across both Game Dashboard and native status-bar screen recording
- * (ScreenInternalAudioRecorder).
+ * Performance & stability architecture:
+ * - NO module.deoptimize() on high-frequency PackageInfoUtils.generateApplicationInfo or
+ *   AudioService.setMode. Only low-frequency capture-policy gate methods are deoptimized.
+ * - All reflection Field/Method handles are resolved ONCE at install time (zero getDeclaredField /
+ *   getDeclaredMethod lookups in any intercept callback).
+ * - Zero PackageManager / ActivityThread / Binder IPC calls on any Hook hot path: interceptors
+ *   perform only O(1) lookups against PolicyCache's immutable `@Volatile Set<String>` and pure
+ *   in-memory `ConcurrentHashMap<Int, Boolean>`; misses immediately fall through without blocking.
+ * - UID resolution & audioserver/PlaybackActivityMonitor cache flushing run exclusively on a
+ *   single MIN_PRIORITY daemon ScheduledExecutorService (boot init, boot settled, Remote Preferences
+ *   change, and AudioService.setMode transitions to MODE_IN_COMMUNICATION / MODE_NORMAL).
  *
- * Uses libxposed API 102 interceptors + ART deoptimization across 3 targeted layers plus
- * proactive audioserver cache flushing:
- * 1. Layer 1 (PackageInfoUtils.generateApplicationInfo): sets PRIVATE_FLAG_ALLOW_AUDIO_PLAYBACK_CAPTURE
- *    on generated ApplicationInfo for allowlisted packages.
- * 2. Layer 2 (AudioSystem.setAllowedCapturePolicy(int uid, int flags)): intercepts the final native
- *    gate to audioserver and forces flags = 0 (clearing AUDIO_FLAG_NO_MEDIA_PROJECTION and
- *    AUDIO_FLAG_NO_SYSTEM_CAPTURE) for allowlisted UIDs.
- * 3. Layer 3 (AudioService & PlaybackActivityMonitor): deoptimizes and intercepts
- *    setAllowedCapturePolicy / getAllowedCapturePolicy to enforce ALLOW_CAPTURE_BY_ALL (1).
- * 4. Active cache flush: on boot completion and on every Remote Preferences change, resolves real
- *    UIDs for allowAudioCapture packages and proactively invokes AudioSystem.setAllowedCapturePolicy(uid, 0)
- *    and PlaybackActivityMonitor.setAllowedCapturePolicy(uid, 1) to clear stale audioserver flags.
- *
- * Safety boundary: never touches Bluetooth A2DP or voice-call audio routing; all hooks and refreshes
- * run off the main thread inside isolated try-catch (Throwable) blocks.
+ * Safety boundary: never touches Bluetooth A2DP or telephony call routing; every hook and async
+ * refresh is wrapped in isolated try-catch (Throwable).
  */
 object AudioCaptureHook {
     private const val TAG = "AudioCapture"
@@ -47,6 +44,7 @@ object AudioCaptureHook {
     private const val CLASS_SERVICE_MANAGER = "android.os.ServiceManager"
     private const val CLASS_LOCAL_SERVICES = "com.android.server.LocalServices"
     private const val CLASS_PACKAGE_MANAGER_INTERNAL = "android.content.pm.PackageManagerInternal"
+    private const val CLASS_ACTIVITY_THREAD = "android.app.ActivityThread"
 
     @Volatile
     private var capturedPlaybackMonitorRef: WeakReference<Any>? = null
@@ -54,8 +52,30 @@ object AudioCaptureHook {
     @Volatile
     private var capturedSystemClassLoader: ClassLoader? = null
 
+    // Pre-cached reflection handles (resolved once during install; never looked up on hot paths)
+    @Volatile
+    private var cachedAudioSystemSetPolicyMethod: Method? = null
+
+    @Volatile
+    private var cachedPlaybackMonitorSetPolicyMethod: Method? = null
+
+    @Volatile
+    private var cachedAudioServiceMonitorField: Field? = null
+
+    @Volatile
+    private var cachedServiceManagerGetServiceMethod: Method? = null
+
+    @Volatile
+    private var cachedLocalServicesGetServiceMethod: Method? = null
+
+    @Volatile
+    private var cachedPmInternalClass: Class<*>? = null
+
+    @Volatile
+    private var cachedActivityThreadCurrentAppMethod: Method? = null
+
     private val changeListenerRegistered = AtomicBoolean(false)
-    private val prefsFlushPending = AtomicBoolean(false)
+    private val coalescedFlushPending = AtomicBoolean(false)
 
     private val flushScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "ScreenPolicy-AudioFlush").apply {
@@ -80,36 +100,27 @@ object AudioCaptureHook {
             val pkgInfoUtils = HookReflect.findClassOrNull(CLASS_PACKAGE_INFO_UTILS, classLoader)
                 ?: return 0 to "PackageInfoUtils:ClassNotFound"
 
+            val field = privateFlagsField
             val targets = selectGenerateAppInfoMethods(pkgInfoUtils)
             var count = 0
             for (method in targets) {
-                runCatching { module.deoptimize(method) }
+                // High-frequency method: NEVER call module.deoptimize(method) here.
                 module.hook(method).intercept { chain ->
+                    val allowSet = PolicyCache.audioPkgs
+                    if (allowSet.isEmpty() || field == null) {
+                        return@intercept chain.proceed()
+                    }
                     val result = chain.proceed()
                     try {
                         val info = result as? ApplicationInfo
-                        if (info != null && PolicyCache.isAudioCaptureAllowed(info.packageName)) {
-                            val field = privateFlagsField
-                            if (field != null) {
-                                val current = field.getInt(info)
-                                if ((current and PRIVATE_FLAG_ALLOW_AUDIO_PLAYBACK_CAPTURE) == 0) {
-                                    field.setInt(info, current or PRIVATE_FLAG_ALLOW_AUDIO_PLAYBACK_CAPTURE)
-                                    DualTrackLogger.logHit(
-                                        scope = PolicyConstants.SCOPE_SYSTEM,
-                                        tag = TAG,
-                                        packageName = info.packageName,
-                                        action = "privateFlags+=ALLOW_AUDIO_PLAYBACK_CAPTURE",
-                                    )
-                                }
+                        if (info != null && allowSet.contains(info.packageName)) {
+                            val current = field.getInt(info)
+                            if ((current and PRIVATE_FLAG_ALLOW_AUDIO_PLAYBACK_CAPTURE) == 0) {
+                                field.setInt(info, current or PRIVATE_FLAG_ALLOW_AUDIO_PLAYBACK_CAPTURE)
                             }
                         }
-                    } catch (t: Throwable) {
-                        DualTrackLogger.logError(
-                            PolicyConstants.SCOPE_SYSTEM,
-                            TAG,
-                            "generateAppInfo_cb",
-                            t,
-                        )
+                    } catch (_: Throwable) {
+                        // Silent fail on high-frequency PackageManager path
                     }
                     result
                 }
@@ -124,6 +135,8 @@ object AudioCaptureHook {
 
     fun installAudioServiceLayer(module: XposedModule, classLoader: ClassLoader): Pair<Int, String?> {
         capturedSystemClassLoader = classLoader
+        preCacheBackgroundHandles(classLoader)
+
         return try {
             var audioHookCount = 0
             val errors = mutableListOf<String>()
@@ -155,6 +168,15 @@ object AudioCaptureHook {
             }
             audioHookCount += playbackMonitorCount
 
+            val setModeCount = try {
+                hookAudioServiceSetMode(module, classLoader)
+            } catch (t: Throwable) {
+                DualTrackLogger.logError(PolicyConstants.SCOPE_SYSTEM, TAG, "install_setMode", t)
+                errors.add("AudioService.setMode:${t.javaClass.simpleName}")
+                0
+            }
+            audioHookCount += setModeCount
+
             registerDynamicRefreshListener(classLoader)
 
             val summaryError = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
@@ -183,40 +205,113 @@ object AudioCaptureHook {
         return ok to detail
     }
 
+    private fun preCacheBackgroundHandles(classLoader: ClassLoader) {
+        try {
+            val intType = Int::class.javaPrimitiveType!!
+            val audioSystemClass = HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, classLoader)
+                ?: HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, null)
+            if (audioSystemClass != null) {
+                cachedAudioSystemSetPolicyMethod = selectAudioSystemSetPolicyMethod(audioSystemClass)
+            }
+
+            val playbackMonitorClass = HookReflect.findClassOrNull(CLASS_PLAYBACK_MONITOR, classLoader)
+            if (playbackMonitorClass != null) {
+                cachedPlaybackMonitorSetPolicyMethod = HookReflect.findMethodExactOrNull(
+                    playbackMonitorClass,
+                    "setAllowedCapturePolicy",
+                    intType,
+                    intType,
+                )
+            }
+
+            val audioServiceClass = HookReflect.findClassOrNull(CLASS_AUDIO_SERVICE, classLoader)
+            if (audioServiceClass != null) {
+                cachedAudioServiceMonitorField = HookReflect.findFieldOrNull(
+                    audioServiceClass,
+                    "mPlaybackMonitor",
+                ) ?: if (playbackMonitorClass != null) {
+                    findFieldByType(audioServiceClass, playbackMonitorClass)
+                } else {
+                    null
+                }
+            }
+
+            val serviceManagerClass = HookReflect.findClassOrNull(CLASS_SERVICE_MANAGER, classLoader)
+                ?: HookReflect.findClassOrNull(CLASS_SERVICE_MANAGER, null)
+            if (serviceManagerClass != null) {
+                cachedServiceManagerGetServiceMethod = HookReflect.findMethodExactOrNull(
+                    serviceManagerClass,
+                    "getService",
+                    String::class.java,
+                )
+            }
+
+            val localServicesClass = HookReflect.findClassOrNull(CLASS_LOCAL_SERVICES, classLoader)
+                ?: HookReflect.findClassOrNull(CLASS_LOCAL_SERVICES, null)
+            if (localServicesClass != null) {
+                cachedLocalServicesGetServiceMethod = HookReflect.findMethodExactOrNull(
+                    localServicesClass,
+                    "getService",
+                    Class::class.java,
+                )
+            }
+
+            cachedPmInternalClass = HookReflect.findClassOrNull(CLASS_PACKAGE_MANAGER_INTERNAL, classLoader)
+                ?: HookReflect.findClassOrNull(CLASS_PACKAGE_MANAGER_INTERNAL, null)
+
+            val activityThreadClass = HookReflect.findClassOrNull(CLASS_ACTIVITY_THREAD, null)
+            if (activityThreadClass != null) {
+                cachedActivityThreadCurrentAppMethod = HookReflect.findMethodExactOrNull(
+                    activityThreadClass,
+                    "currentApplication",
+                )
+            }
+        } catch (_: Throwable) {
+            // Non-fatal: missing optional handles fail safely during async background flush
+        }
+    }
+
+    private fun findFieldByType(ownerClass: Class<*>, targetType: Class<*>): Field? {
+        var current: Class<*>? = ownerClass
+        while (current != null && current != Any::class.java) {
+            for (field in current.declaredFields) {
+                if (targetType.isAssignableFrom(field.type)) {
+                    field.isAccessible = true
+                    return field
+                }
+            }
+            current = current.superclass
+        }
+        return null
+    }
+
     /**
-     * Registers a one-time PolicyCache listener so any Remote Preferences update immediately
-     * flushes audioserver & PlaybackActivityMonitor capture policies off the callback thread.
+     * Registers a one-time PolicyCache listener so any Remote Preferences update asynchronously
+     * refreshes in-memory UID allowlists and flushes audioserver/PlaybackActivityMonitor policies.
      */
     private fun registerDynamicRefreshListener(classLoader: ClassLoader) {
         if (!changeListenerRegistered.compareAndSet(false, true)) return
         PolicyCache.addPolicyChangeListener {
-            if (prefsFlushPending.compareAndSet(false, true)) {
-                scheduleActiveCacheRefresh(
-                    classLoader = capturedSystemClassLoader ?: classLoader,
-                    delayMs = 150L,
-                    reason = "prefs_changed",
-                )
-            }
+            scheduleCoalescedRefresh(
+                classLoader = capturedSystemClassLoader ?: classLoader,
+                delayMs = 150L,
+                reason = "prefs_changed",
+            )
         }
     }
 
-    /**
-     * Schedules an asynchronous MIN_PRIORITY background flush of audioserver and
-     * PlaybackActivityMonitor policies for all allowAudioCapture packages.
-     */
-    fun scheduleActiveCacheRefresh(
+    internal fun scheduleCoalescedRefresh(
         classLoader: ClassLoader,
-        delayMs: Long = 0L,
-        reason: String = "init",
+        delayMs: Long,
+        reason: String,
     ) {
+        if (!coalescedFlushPending.compareAndSet(false, true)) return
         try {
             flushScheduler.schedule(
                 {
-                    if (reason == "prefs_changed") {
-                        prefsFlushPending.set(false)
-                    }
+                    coalescedFlushPending.set(false)
                     try {
-                        flushAllowedCapturePoliciesForAllowlist(classLoader, reason)
+                        refreshUidsAndFlushAudioPolicies(classLoader, reason)
                     } catch (t: Throwable) {
                         DualTrackLogger.logError(
                             PolicyConstants.SCOPE_SYSTEM,
@@ -230,39 +325,103 @@ object AudioCaptureHook {
                 TimeUnit.MILLISECONDS,
             )
         } catch (t: Throwable) {
-            if (reason == "prefs_changed") {
-                prefsFlushPending.set(false)
-            }
+            coalescedFlushPending.set(false)
             DualTrackLogger.logError(PolicyConstants.SCOPE_SYSTEM, TAG, "schedule_flush_$reason", t)
         }
     }
 
     /**
-     * Proactively clears stale audioserver (flags=0) and PlaybackActivityMonitor (policy=1)
-     * capture restrictions for all packages currently enabled for allowAudioCapture.
+     * Schedules an asynchronous MIN_PRIORITY background UID resolution + audioserver/
+     * PlaybackActivityMonitor cache refresh.
      */
-    fun flushAllowedCapturePoliciesForAllowlist(
+    fun scheduleActiveCacheRefresh(
+        classLoader: ClassLoader,
+        delayMs: Long = 0L,
+        reason: String = "init",
+    ) {
+        try {
+            flushScheduler.schedule(
+                {
+                    try {
+                        refreshUidsAndFlushAudioPolicies(classLoader, reason)
+                    } catch (t: Throwable) {
+                        DualTrackLogger.logError(
+                            PolicyConstants.SCOPE_SYSTEM,
+                            TAG,
+                            "cache_flush_$reason",
+                            t,
+                        )
+                    }
+                },
+                delayMs.coerceAtLeast(0L),
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (t: Throwable) {
+            DualTrackLogger.logError(PolicyConstants.SCOPE_SYSTEM, TAG, "schedule_flush_$reason", t)
+        }
+    }
+
+    /**
+     * Runs EXCLUSIVELY on the MIN_PRIORITY background thread:
+     * 1. Resolves real UIDs for allowAudioCapture & blockCaptureDetect packages and updates
+     *    PolicyCache's pure in-memory ConcurrentHashMap<Int, Boolean> maps.
+     * 2. Proactively invokes AudioSystem.setAllowedCapturePolicy(uid, 0) and
+     *    PlaybackActivityMonitor.setAllowedCapturePolicy(uid, 1) to clear stale audioserver cache.
+     */
+    fun refreshUidsAndFlushAudioPolicies(
         classLoader: ClassLoader,
         reason: String = "manual",
     ): Int {
-        val allowedPackages = PolicyCache.getAudioCaptureAllowedPackages()
-        if (allowedPackages.isEmpty()) return 0
+        val audioPackages = PolicyCache.audioPkgs
+        val detectPackages = PolicyCache.detectPkgs
 
-        val audioSystemClass = HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, classLoader)
-            ?: HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, null)
+        // Refresh capture-detection UID map asynchronously so CaptureDetectHook stays 100% O(1) memory-only
+        if (detectPackages.isEmpty()) {
+            PolicyCache.replaceResolvedDetectUids(emptyMap())
+        } else {
+            val resolvedDetect = HashMap<Int, String>(detectPackages.size)
+            for (pkg in detectPackages) {
+                val uid = resolveUidForPackageOnBackground(pkg, classLoader)
+                if (uid > 0) {
+                    resolvedDetect[uid] = pkg
+                }
+            }
+            if (resolvedDetect.isNotEmpty()) {
+                PolicyCache.replaceResolvedDetectUids(resolvedDetect)
+            }
+        }
+
+        if (audioPackages.isEmpty()) {
+            PolicyCache.replaceResolvedAudioUids(emptyMap())
+            return 0
+        }
+
+        val resolvedAudio = LinkedHashMap<Int, String>(audioPackages.size)
+        for (pkg in audioPackages) {
+            val uid = resolveUidForPackageOnBackground(pkg, classLoader)
+            if (uid > 0) {
+                resolvedAudio[uid] = pkg
+            }
+        }
+        if (resolvedAudio.isNotEmpty()) {
+            PolicyCache.replaceResolvedAudioUids(resolvedAudio)
+        }
+
+        val audioSystemMethod = cachedAudioSystemSetPolicyMethod
+            ?: (HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, classLoader)
+                ?: HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, null))
+                ?.let { selectAudioSystemSetPolicyMethod(it) }
+                ?.also { cachedAudioSystemSetPolicyMethod = it }
         val playbackMonitor = resolvePlaybackActivityMonitorInstance(classLoader)
 
         var flushedCount = 0
-        for (pkg in allowedPackages) {
+        for ((uid, pkg) in resolvedAudio) {
             try {
-                val uid = resolveUidForPackage(pkg, classLoader)
-                if (uid <= 0) continue
-
-                PolicyCache.registerResolvedUid(uid, pkg)
-                val (audioSysOk, monitorOk) = flushPolicyForTarget(
+                val (audioSysOk, monitorOk) = flushPolicyUsingHandles(
                     uid = uid,
-                    audioSystemClass = audioSystemClass,
+                    audioSystemMethod = audioSystemMethod,
                     playbackMonitorInstance = playbackMonitor,
+                    playbackMonitorMethod = cachedPlaybackMonitorSetPolicyMethod,
                 )
                 if (audioSysOk || monitorOk) {
                     flushedCount++
@@ -287,37 +446,40 @@ object AudioCaptureHook {
 
     /**
      * Layer 2: Hooks android.media.AudioSystem.setAllowedCapturePolicy(int uid, int flags) —
-     * the final JNI gate into native audioserver. Forces flags = 0 (clearing
-     * AUDIO_FLAG_NO_MEDIA_PROJECTION and AUDIO_FLAG_NO_SYSTEM_CAPTURE) for allowlisted UIDs.
+     * the final JNI gate into native audioserver (low-frequency; safe to deoptimize).
+     * Forces flags = 0 (clearing AUDIO_FLAG_NO_MEDIA_PROJECTION and AUDIO_FLAG_NO_SYSTEM_CAPTURE)
+     * for UIDs present in PolicyCache's pure in-memory audioAllowedUids map.
      */
     private fun hookAudioSystemGate(module: XposedModule, classLoader: ClassLoader): Int {
-        val audioSystemClass = HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, classLoader)
-            ?: HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, null)
+        val targetMethod = cachedAudioSystemSetPolicyMethod
+            ?: (HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, classLoader)
+                ?: HookReflect.findClassOrNull(CLASS_AUDIO_SYSTEM, null))
+                ?.let { selectAudioSystemSetPolicyMethod(it) }
             ?: return 0
 
-        val targetMethod = selectAudioSystemSetPolicyMethod(audioSystemClass) ?: return 0
+        cachedAudioSystemSetPolicyMethod = targetMethod
         runCatching { module.deoptimize(targetMethod) }
 
         module.hook(targetMethod).intercept { chain ->
+            if (PolicyCache.audioPkgs.isEmpty()) {
+                return@intercept chain.proceed()
+            }
             try {
                 val args = chain.args
                 if (args.size >= 2 && args[0] is Int && args[1] is Int) {
                     val uid = args[0] as Int
                     val flags = args[1] as Int
-                    val matchedPkg = PolicyCache.findAllowlistedPackageForUid(uid) {
-                        it.allowAudioCapture
-                    }
-                    val effectiveFlags = computeEffectiveAudioSystemFlags(
-                        currentFlags = flags,
-                        isAllowlisted = matchedPkg != null,
-                    )
-                    if (matchedPkg != null && effectiveFlags != flags) {
+                    if (flags != AUDIO_SYSTEM_CAPTURE_ALLOW_ALL &&
+                        PolicyCache.isAudioCaptureUidAllowed(uid)
+                    ) {
+                        val effectiveFlags = computeEffectiveAudioSystemFlags(flags, isAllowlisted = true)
                         val updatedArgs = args.toTypedArray()
                         updatedArgs[1] = effectiveFlags
+                        val pkg = PolicyCache.getAudioPackageNameForUid(uid) ?: "uid:$uid"
                         DualTrackLogger.logHit(
                             scope = PolicyConstants.SCOPE_SYSTEM,
                             tag = TAG,
-                            packageName = matchedPkg,
+                            packageName = pkg,
                             action = "AudioSystem.setAllowedCapturePolicy(uid=$uid, flags=0x${flags.toString(16)}->0)",
                         )
                         return@intercept chain.proceed(updatedArgs)
@@ -334,6 +496,60 @@ object AudioCaptureHook {
             chain.proceed()
         }
         return 1
+    }
+
+    /**
+     * Lightweight AudioService.setMode listener (NO deoptimize, zero main-thread blocking).
+     * When entering multiplayer voice chat (MODE_IN_COMMUNICATION = 3) or returning to
+     * MODE_NORMAL (0) while allowAudioCapture has entries, asynchronously schedules a debounced
+     * background cache flush so audioserver retains flags=0 for allowlisted games.
+     */
+    private fun hookAudioServiceSetMode(module: XposedModule, classLoader: ClassLoader): Int {
+        val audioServiceClass = HookReflect.findClassOrNull(CLASS_AUDIO_SERVICE, classLoader)
+            ?: return 0
+
+        val targets = selectAudioServiceSetModeMethods(audioServiceClass)
+        var count = 0
+        for (method in targets) {
+            // Lightweight listener: do NOT deoptimize AudioService.setMode.
+            module.hook(method).intercept { chain ->
+                val result = chain.proceed()
+                if (PolicyCache.audioPkgs.isEmpty()) {
+                    return@intercept result
+                }
+                try {
+                    val args = chain.args
+                    if (args.isNotEmpty() && args[0] is Int) {
+                        val mode = args[0] as Int
+                        if (shouldTriggerFlushForAudioMode(mode, hasAudioAllowlist = true)) {
+                            scheduleCoalescedRefresh(
+                                classLoader = capturedSystemClassLoader ?: classLoader,
+                                delayMs = 200L,
+                                reason = "setMode_$mode",
+                            )
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Never disrupt AudioService.setMode
+                }
+                result
+            }
+            count++
+        }
+        return count
+    }
+
+    internal fun selectAudioServiceSetModeMethods(audioServiceClass: Class<*>): List<Method> {
+        return audioServiceClass.declaredMethods.filter { method ->
+            method.name == "setMode" &&
+                method.parameterCount >= 1 &&
+                method.parameterTypes[0] == Int::class.javaPrimitiveType
+        }.sortedByDescending { it.parameterCount }.take(2)
+    }
+
+    internal fun shouldTriggerFlushForAudioMode(mode: Int, hasAudioAllowlist: Boolean): Boolean {
+        if (!hasAudioAllowlist) return false
+        return mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_NORMAL
     }
 
     private fun selectGenerateAppInfoMethods(pkgInfoUtils: Class<*>): List<Method> {
@@ -368,15 +584,28 @@ object AudioCaptureHook {
         playbackMonitorInstance: Any?,
     ): Pair<Boolean, Boolean> {
         val intType = Int::class.javaPrimitiveType!!
-        val audioSysOk = if (audioSystemClass != null) {
+        val audioSysMethod = audioSystemClass?.let { selectAudioSystemSetPolicyMethod(it) }
+        val monitorMethod = playbackMonitorInstance?.let {
+            HookReflect.findMethodExactOrNull(
+                it.javaClass,
+                "setAllowedCapturePolicy",
+                intType,
+                intType,
+            )
+        }
+        return flushPolicyUsingHandles(uid, audioSysMethod, playbackMonitorInstance, monitorMethod)
+    }
+
+    private fun flushPolicyUsingHandles(
+        uid: Int,
+        audioSystemMethod: Method?,
+        playbackMonitorInstance: Any?,
+        playbackMonitorMethod: Method?,
+    ): Pair<Boolean, Boolean> {
+        val audioSysOk = if (audioSystemMethod != null) {
             try {
-                val method = selectAudioSystemSetPolicyMethod(audioSystemClass)
-                if (method != null) {
-                    method.invoke(null, uid, AUDIO_SYSTEM_CAPTURE_ALLOW_ALL)
-                    true
-                } else {
-                    false
-                }
+                audioSystemMethod.invoke(null, uid, AUDIO_SYSTEM_CAPTURE_ALLOW_ALL)
+                true
             } catch (_: Throwable) {
                 false
             }
@@ -384,20 +613,10 @@ object AudioCaptureHook {
             false
         }
 
-        val monitorOk = if (playbackMonitorInstance != null) {
+        val monitorOk = if (playbackMonitorInstance != null && playbackMonitorMethod != null) {
             try {
-                val method = HookReflect.findMethodExactOrNull(
-                    playbackMonitorInstance.javaClass,
-                    "setAllowedCapturePolicy",
-                    intType,
-                    intType,
-                )
-                if (method != null) {
-                    method.invoke(playbackMonitorInstance, uid, ALLOW_CAPTURE_BY_ALL)
-                    true
-                } else {
-                    false
-                }
+                playbackMonitorMethod.invoke(playbackMonitorInstance, uid, ALLOW_CAPTURE_BY_ALL)
+                true
             } catch (_: Throwable) {
                 false
             }
@@ -412,60 +631,30 @@ object AudioCaptureHook {
         capturedPlaybackMonitorRef?.get()?.let { return it }
 
         return try {
-            val serviceManager = HookReflect.findClassOrNull(CLASS_SERVICE_MANAGER, classLoader)
-                ?: HookReflect.findClassOrNull(CLASS_SERVICE_MANAGER, null)
-                ?: return null
-            val audioService = HookReflect.callStaticMethodExactOrNull(
-                serviceManager,
-                "getService",
-                arrayOf(String::class.java),
-                "audio",
-            ) ?: return null
-
-            val playbackMonitorClass = HookReflect.findClassOrNull(CLASS_PLAYBACK_MONITOR, classLoader)
-
-            val byName = HookReflect.getObjectFieldOrNull(audioService, "mPlaybackMonitor")
-            if (byName != null && (playbackMonitorClass == null || playbackMonitorClass.isInstance(byName))) {
-                capturedPlaybackMonitorRef = WeakReference(byName)
-                return byName
+            val getService = cachedServiceManagerGetServiceMethod ?: return null
+            val audioService = getService.invoke(null, "audio") ?: return null
+            val field = cachedAudioServiceMonitorField ?: return null
+            val monitor = field.get(audioService)
+            if (monitor != null) {
+                capturedPlaybackMonitorRef = WeakReference(monitor)
             }
-
-            if (playbackMonitorClass != null) {
-                var current: Class<*>? = audioService.javaClass
-                while (current != null && current != Any::class.java) {
-                    for (field in current.declaredFields) {
-                        if (playbackMonitorClass.isAssignableFrom(field.type)) {
-                            field.isAccessible = true
-                            val value = field.get(audioService)
-                            if (value != null) {
-                                capturedPlaybackMonitorRef = WeakReference(value)
-                                return value
-                            }
-                        }
-                    }
-                    current = current.superclass
-                }
-            }
-            null
+            monitor
         } catch (_: Throwable) {
             null
         }
     }
 
-    private fun resolveUidForPackage(packageName: String, classLoader: ClassLoader): Int {
-        // 1. PackageManagerInternal via LocalServices (fastest, authoritative inside system_server)
+    /**
+     * Resolves a package's real UID EXCLUSIVELY on the MIN_PRIORITY background thread.
+     * Never invoked from any Hook intercept callback.
+     */
+    private fun resolveUidForPackageOnBackground(packageName: String, classLoader: ClassLoader): Int {
+        // 1. PackageManagerInternal via LocalServices (authoritative in system_server, zero Binder IPC)
         try {
-            val localServices = HookReflect.findClassOrNull(CLASS_LOCAL_SERVICES, classLoader)
-                ?: HookReflect.findClassOrNull(CLASS_LOCAL_SERVICES, null)
-            val pmInternalClass = HookReflect.findClassOrNull(CLASS_PACKAGE_MANAGER_INTERNAL, classLoader)
-                ?: HookReflect.findClassOrNull(CLASS_PACKAGE_MANAGER_INTERNAL, null)
-            if (localServices != null && pmInternalClass != null) {
-                val pmInternal = HookReflect.callStaticMethodExactOrNull(
-                    localServices,
-                    "getService",
-                    arrayOf(Class::class.java),
-                    pmInternalClass,
-                )
+            val getService = cachedLocalServicesGetServiceMethod
+            val pmInternalClass = cachedPmInternalClass
+            if (getService != null && pmInternalClass != null) {
+                val pmInternal = getService.invoke(null, pmInternalClass)
                 if (pmInternal != null) {
                     val longFlagsUid = HookReflect.callMethodExactOrNull(
                         pmInternal,
@@ -500,16 +689,14 @@ object AudioCaptureHook {
                 }
             }
         } catch (_: Throwable) {
-            // Fall through to PackageManager
+            // Fall through to currentApplication PackageManager
         }
 
-        // 2. Fallback to system context PackageManager
+        // 2. Fallback to currentApplication().packageManager (background thread only)
         try {
-            val pm = PolicyCache.resolveSystemPackageManager()
-            if (pm != null) {
-                val uid = pm.getPackageUid(packageName, 0)
-                if (uid > 0) return uid
-            }
+            val app = cachedActivityThreadCurrentAppMethod?.invoke(null) as? Application
+            val uid = app?.packageManager?.getPackageUid(packageName, 0) ?: -1
+            if (uid > 0) return uid
         } catch (_: Throwable) {
             // Package may not be installed or PM not ready yet
         }
@@ -524,6 +711,7 @@ object AudioCaptureHook {
         captureMonitor: Boolean,
     ): Int {
         val targetClass = HookReflect.findClassOrNull(className, classLoader) ?: return 0
+        val simpleName = targetClass.simpleName
         var count = 0
 
         val setTargets = targetClass.declaredMethods.filter { method ->
@@ -535,10 +723,13 @@ object AudioCaptureHook {
         for (method in setTargets) {
             runCatching { module.deoptimize(method) }
             module.hook(method).intercept { chain ->
+                if (captureMonitor) {
+                    chain.thisObject?.let { capturedPlaybackMonitorRef = WeakReference(it) }
+                }
+                if (PolicyCache.audioPkgs.isEmpty()) {
+                    return@intercept chain.proceed()
+                }
                 try {
-                    if (captureMonitor) {
-                        chain.thisObject?.let { capturedPlaybackMonitorRef = WeakReference(it) }
-                    }
                     val args = chain.args
                     if (args.isNotEmpty()) {
                         val (uid, policyIndex) = when {
@@ -549,22 +740,22 @@ object AudioCaptureHook {
                             else -> null
                         } ?: return@intercept chain.proceed()
 
-                        val matchedPkg = PolicyCache.findAllowlistedPackageForUid(uid) {
-                            it.allowAudioCapture
-                        }
                         val currentPolicy = args[policyIndex] as Int
-                        val effectivePolicy = computeEffectiveServiceCapturePolicy(
-                            currentPolicy = currentPolicy,
-                            isAllowlisted = matchedPkg != null,
-                        )
-                        if (matchedPkg != null && effectivePolicy != currentPolicy) {
+                        if (currentPolicy != ALLOW_CAPTURE_BY_ALL &&
+                            PolicyCache.isAudioCaptureUidAllowed(uid)
+                        ) {
+                            val effectivePolicy = computeEffectiveServiceCapturePolicy(
+                                currentPolicy = currentPolicy,
+                                isAllowlisted = true,
+                            )
                             val updatedArgs = args.toTypedArray()
                             updatedArgs[policyIndex] = effectivePolicy
+                            val pkg = PolicyCache.getAudioPackageNameForUid(uid) ?: "uid:$uid"
                             DualTrackLogger.logHit(
                                 scope = PolicyConstants.SCOPE_SYSTEM,
                                 tag = TAG,
-                                packageName = matchedPkg,
-                                action = "${targetClass.simpleName}.setAllowedCapturePolicy(uid=$uid, $currentPolicy->ALLOW_CAPTURE_BY_ALL)",
+                                packageName = pkg,
+                                action = "$simpleName.setAllowedCapturePolicy(uid=$uid, $currentPolicy->ALLOW_CAPTURE_BY_ALL)",
                             )
                             return@intercept chain.proceed(updatedArgs)
                         }
@@ -592,11 +783,14 @@ object AudioCaptureHook {
         for (method in getTargets) {
             runCatching { module.deoptimize(method) }
             module.hook(method).intercept { chain ->
+                if (captureMonitor) {
+                    chain.thisObject?.let { capturedPlaybackMonitorRef = WeakReference(it) }
+                }
+                if (PolicyCache.audioPkgs.isEmpty()) {
+                    return@intercept chain.proceed()
+                }
                 val result = chain.proceed()
                 try {
-                    if (captureMonitor) {
-                        chain.thisObject?.let { capturedPlaybackMonitorRef = WeakReference(it) }
-                    }
                     val current = result as? Int
                     if (current != null && current != ALLOW_CAPTURE_BY_ALL) {
                         val args = chain.args
@@ -605,15 +799,13 @@ object AudioCaptureHook {
                         } else {
                             Binder.getCallingUid()
                         }
-                        val matchedPkg = PolicyCache.findAllowlistedPackageForUid(uid) {
-                            it.allowAudioCapture
-                        }
-                        if (matchedPkg != null) {
+                        if (PolicyCache.isAudioCaptureUidAllowed(uid)) {
+                            val pkg = PolicyCache.getAudioPackageNameForUid(uid) ?: "uid:$uid"
                             DualTrackLogger.logHit(
                                 scope = PolicyConstants.SCOPE_SYSTEM,
                                 tag = TAG,
-                                packageName = matchedPkg,
-                                action = "${targetClass.simpleName}.getAllowedCapturePolicy(uid=$uid)->ALLOW_CAPTURE_BY_ALL",
+                                packageName = pkg,
+                                action = "$simpleName.getAllowedCapturePolicy(uid=$uid)->ALLOW_CAPTURE_BY_ALL",
                             )
                             return@intercept ALLOW_CAPTURE_BY_ALL
                         }

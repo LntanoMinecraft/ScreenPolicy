@@ -8,7 +8,8 @@ import io.github.libxposed.api.XposedModule
  * Android 17 (API 37) system_server hook suppressing screenshot (ScreenCaptureCallback) and
  * screen recording (ScreenRecordingCallback) observer registration for allowlisted packages.
  *
- * Uses libxposed API 102 interceptors on targeted declaredMethods.
+ * Uses pure in-memory O(1) UID allowlist checks (`PolicyCache.isCaptureDetectUidAllowed`) with
+ * zero PackageManager IPC or reflection lookups inside interceptors.
  */
 object CaptureDetectHook {
     private const val TAG = "CaptureDetect"
@@ -32,15 +33,17 @@ object CaptureDetectHook {
 
                 for (method in targets) {
                     module.hook(method).intercept { chain ->
+                        if (PolicyCache.detectPkgs.isEmpty()) {
+                            return@intercept chain.proceed()
+                        }
                         try {
-                            val matchedPkg = PolicyCache.findAllowlistedPackageForUid(
-                                Binder.getCallingUid(),
-                            ) { it.blockCaptureDetect }
-                            if (matchedPkg != null) {
+                            val uid = Binder.getCallingUid()
+                            if (PolicyCache.isCaptureDetectUidAllowed(uid)) {
+                                val pkg = PolicyCache.getCaptureDetectPackageNameForUid(uid) ?: "uid:$uid"
                                 DualTrackLogger.logHit(
                                     scope = PolicyConstants.SCOPE_SYSTEM,
                                     tag = TAG,
-                                    packageName = matchedPkg,
+                                    packageName = pkg,
                                     action = "blocked registerScreenCaptureObserver",
                                 )
                                 return@intercept null
@@ -114,15 +117,17 @@ object CaptureDetectHook {
         actionLabel: String,
     ) {
         module.hook(method).intercept { chain ->
+            if (PolicyCache.detectPkgs.isEmpty()) {
+                return@intercept chain.proceed()
+            }
             try {
-                val matchedPkg = PolicyCache.findAllowlistedPackageForUid(
-                    Binder.getCallingUid(),
-                ) { it.blockCaptureDetect }
-                if (matchedPkg != null) {
+                val uid = Binder.getCallingUid()
+                if (PolicyCache.isCaptureDetectUidAllowed(uid)) {
+                    val pkg = PolicyCache.getCaptureDetectPackageNameForUid(uid) ?: "uid:$uid"
                     DualTrackLogger.logHit(
                         scope = PolicyConstants.SCOPE_SYSTEM,
                         tag = TAG,
-                        packageName = matchedPkg,
+                        packageName = pkg,
                         action = "blocked $actionLabel",
                     )
                     return@intercept false

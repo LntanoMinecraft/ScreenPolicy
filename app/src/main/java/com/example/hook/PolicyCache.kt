@@ -1,37 +1,53 @@
 package com.example.hook
 
-import android.app.Application
-import android.content.Context
 import android.content.SharedPreferences
-import android.content.pm.PackageManager
-import android.os.SystemClock
 import com.example.data.PolicyConstants
 import com.example.data.PolicyJsonCodec
 import com.example.model.AppPolicy
 import io.github.libxposed.api.XposedModule
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * High-frequency, zero-disk-polling runtime policy cache for system_server and SystemUI.
+ * Lock-free, zero-IPC, zero-reflection runtime policy cache for system_server and SystemUI.
  *
- * Powered by libxposed API 102 Remote Preferences ("screen_policy") with a real-time
- * OnSharedPreferenceChangeListener:
- * - Hot paths (e.g., WindowState.isSecureLocked at 120Hz) perform only a lock-free
- *   ConcurrentHashMap lookup with zero disk IO and zero polling overhead.
- * - Any preference update written by the app UI via XposedService pushes an instant
- *   in-memory cache refresh in milliseconds and notifies registered policy listeners
- *   (e.g., AudioCaptureHook active audioserver cache refresh).
+ * Performance contract:
+ * - Splits allowlisted packages into 4 independent immutable `@Volatile Set<String>` snapshots
+ *   (`screenshotPkgs`, `screenRecordPkgs`, `audioPkgs`, `detectPkgs`) rebuilt atomically off
+ *   hot paths whenever Remote Preferences load or change.
+ * - Maintains pure in-memory `ConcurrentHashMap<Int, Boolean>` UID sets (`audioAllowedUids`,
+ *   `detectAllowedUids`) populated asynchronously ONLY on a MIN_PRIORITY background thread.
+ * - NEVER invokes PackageManager, ActivityThread, or any Binder IPC on any Hook hot path;
+ *   cache misses immediately return false with zero blocking.
  */
 object PolicyCache {
-    private const val UID_CACHE_TTL_MS = 5000L
-    private const val EMPTY_UID_CACHE_TTL_MS = 500L
-
-    private val policyMap = ConcurrentHashMap<String, AppPolicy>()
     private val changeListeners = CopyOnWriteArrayList<() -> Unit>()
 
     @Volatile
     private var remotePrefs: SharedPreferences? = null
+
+    @Volatile
+    var screenshotPkgs: Set<String> = emptySet()
+        private set
+
+    @Volatile
+    var screenRecordPkgs: Set<String> = emptySet()
+        private set
+
+    @Volatile
+    var audioPkgs: Set<String> = emptySet()
+        private set
+
+    @Volatile
+    var detectPkgs: Set<String> = emptySet()
+        private set
+
+    val audioAllowedUids: ConcurrentHashMap<Int, Boolean> = ConcurrentHashMap()
+    private val audioUidToPackage: ConcurrentHashMap<Int, String> = ConcurrentHashMap()
+
+    val detectAllowedUids: ConcurrentHashMap<Int, Boolean> = ConcurrentHashMap()
+    private val detectUidToPackage: ConcurrentHashMap<Int, String> = ConcurrentHashMap()
 
     private val prefsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, _ ->
         try {
@@ -52,13 +68,6 @@ object PolicyCache {
     @Volatile
     var verboseLogging: Boolean = false
         private set
-
-    private data class CachedUidPackages(
-        val packages: Array<String>,
-        val expiresAtMs: Long,
-    )
-
-    private val uidCache = ConcurrentHashMap<Int, CachedUidPackages>()
 
     fun init(module: XposedModule, scope: String) {
         try {
@@ -97,20 +106,47 @@ object PolicyCache {
             config.verboseLogging,
         )
 
-        val incoming = config.appPolicies
-        val iterator = policyMap.keys.iterator()
-        while (iterator.hasNext()) {
-            val existingKey = iterator.next()
-            if (!incoming.containsKey(existingKey)) {
-                iterator.remove()
-            }
+        val nextScreenshot = HashSet<String>()
+        val nextScreenRecord = HashSet<String>()
+        val nextAudio = HashSet<String>()
+        val nextDetect = HashSet<String>()
+
+        config.appPolicies.forEach { (pkg: String, policy: AppPolicy) ->
+            if (pkg.isEmpty()) return@forEach
+            if (policy.allowScreenshot) nextScreenshot.add(pkg)
+            if (policy.allowScreenRecord) nextScreenRecord.add(pkg)
+            if (policy.allowAudioCapture) nextAudio.add(pkg)
+            if (policy.blockCaptureDetect) nextDetect.add(pkg)
         }
-        incoming.forEach { (pkg, policy) ->
-            if (policy.hasAnyEnabled) {
-                policyMap[pkg] = policy
-            } else {
-                policyMap.remove(pkg)
-            }
+
+        screenshotPkgs = if (nextScreenshot.isEmpty()) {
+            emptySet()
+        } else {
+            Collections.unmodifiableSet(nextScreenshot)
+        }
+        screenRecordPkgs = if (nextScreenRecord.isEmpty()) {
+            emptySet()
+        } else {
+            Collections.unmodifiableSet(nextScreenRecord)
+        }
+        audioPkgs = if (nextAudio.isEmpty()) {
+            emptySet()
+        } else {
+            Collections.unmodifiableSet(nextAudio)
+        }
+        detectPkgs = if (nextDetect.isEmpty()) {
+            emptySet()
+        } else {
+            Collections.unmodifiableSet(nextDetect)
+        }
+
+        if (nextAudio.isEmpty()) {
+            audioAllowedUids.clear()
+            audioUidToPackage.clear()
+        }
+        if (nextDetect.isEmpty()) {
+            detectAllowedUids.clear()
+            detectUidToPackage.clear()
         }
 
         for (listener in changeListeners) {
@@ -122,35 +158,100 @@ object PolicyCache {
         }
     }
 
-    fun getPolicy(packageName: String?): AppPolicy? {
-        if (packageName.isNullOrEmpty()) return null
-        return policyMap[packageName]
-    }
-
-    fun getAudioCaptureAllowedPackages(): Set<String> {
-        val result = LinkedHashSet<String>()
-        policyMap.forEach { (pkg, policy) ->
-            if (policy.allowAudioCapture) {
-                result.add(pkg)
-            }
-        }
-        return result
-    }
-
     fun isScreenshotAllowed(packageName: String?): Boolean {
-        return getPolicy(packageName)?.allowScreenshot == true
+        if (packageName.isNullOrEmpty()) return false
+        return screenshotPkgs.contains(packageName)
     }
 
     fun isScreenRecordAllowed(packageName: String?): Boolean {
-        return getPolicy(packageName)?.allowScreenRecord == true
+        if (packageName.isNullOrEmpty()) return false
+        return screenRecordPkgs.contains(packageName)
     }
 
     fun isAudioCaptureAllowed(packageName: String?): Boolean {
-        return getPolicy(packageName)?.allowAudioCapture == true
+        if (packageName.isNullOrEmpty()) return false
+        return audioPkgs.contains(packageName)
     }
 
     fun isBlockCaptureDetectEnabled(packageName: String?): Boolean {
-        return getPolicy(packageName)?.blockCaptureDetect == true
+        if (packageName.isNullOrEmpty()) return false
+        return detectPkgs.contains(packageName)
+    }
+
+    fun isAudioCaptureUidAllowed(uid: Int): Boolean {
+        if (uid <= 0 || audioPkgs.isEmpty()) return false
+        return audioAllowedUids[uid] == true
+    }
+
+    fun getAudioPackageNameForUid(uid: Int): String? {
+        return audioUidToPackage[uid]
+    }
+
+    fun isCaptureDetectUidAllowed(uid: Int): Boolean {
+        if (uid <= 0 || detectPkgs.isEmpty()) return false
+        return detectAllowedUids[uid] == true
+    }
+
+    fun getCaptureDetectPackageNameForUid(uid: Int): String? {
+        return detectUidToPackage[uid]
+    }
+
+    /**
+     * Atomically reconciles the in-memory audio UID allowlist from background UID resolution.
+     * Only invoked on MIN_PRIORITY background threads — never on Hook hot paths.
+     */
+    internal fun replaceResolvedAudioUids(uidToPkg: Map<Int, String>) {
+        val allowedSet = uidToPkg.keys
+        val iter = audioAllowedUids.keys.iterator()
+        while (iter.hasNext()) {
+            val existingUid = iter.next()
+            if (!allowedSet.contains(existingUid)) {
+                iter.remove()
+                audioUidToPackage.remove(existingUid)
+            }
+        }
+        uidToPkg.forEach { (uid, pkg) ->
+            if (uid > 0 && pkg.isNotEmpty()) {
+                audioAllowedUids[uid] = true
+                audioUidToPackage[uid] = pkg
+            }
+        }
+    }
+
+    /**
+     * Atomically reconciles the in-memory capture-detection UID allowlist from background UID resolution.
+     * Only invoked on MIN_PRIORITY background threads — never on Hook hot paths.
+     */
+    internal fun replaceResolvedDetectUids(uidToPkg: Map<Int, String>) {
+        val allowedSet = uidToPkg.keys
+        val iter = detectAllowedUids.keys.iterator()
+        while (iter.hasNext()) {
+            val existingUid = iter.next()
+            if (!allowedSet.contains(existingUid)) {
+                iter.remove()
+                detectUidToPackage.remove(existingUid)
+            }
+        }
+        uidToPkg.forEach { (uid, pkg) ->
+            if (uid > 0 && pkg.isNotEmpty()) {
+                detectAllowedUids[uid] = true
+                detectUidToPackage[uid] = pkg
+            }
+        }
+    }
+
+    internal fun registerAudioUidForTest(uid: Int, packageName: String) {
+        if (uid > 0 && packageName.isNotEmpty()) {
+            audioAllowedUids[uid] = true
+            audioUidToPackage[uid] = packageName
+        }
+    }
+
+    internal fun registerDetectUidForTest(uid: Int, packageName: String) {
+        if (uid > 0 && packageName.isNotEmpty()) {
+            detectAllowedUids[uid] = true
+            detectUidToPackage[uid] = packageName
+        }
     }
 
     fun isGameDashboardFixEnabled(): Boolean {
@@ -163,114 +264,5 @@ object PolicyCache {
 
     fun isVerboseEnabled(): Boolean {
         return verboseLogging
-    }
-
-    /**
-     * Seeds the UID -> package cache when a proactive package->UID lookup succeeds,
-     * ensuring instant hit resolution on the AudioSystem/AudioService hot path.
-     */
-    internal fun registerResolvedUid(uid: Int, packageName: String) {
-        if (uid <= 0 || packageName.isEmpty()) return
-        val now = SystemClock.elapsedRealtime()
-        val existing = uidCache[uid]?.packages
-        val merged = if (existing == null || existing.isEmpty()) {
-            arrayOf(packageName)
-        } else if (existing.contains(packageName)) {
-            existing
-        } else {
-            existing + packageName
-        }
-        if (uidCache.size > 256) {
-            uidCache.clear()
-        }
-        uidCache[uid] = CachedUidPackages(merged, now + UID_CACHE_TTL_MS)
-    }
-
-    fun resolvePackagesForUid(uid: Int): Array<String> {
-        if (uid <= 0) return emptyArray()
-        val now = SystemClock.elapsedRealtime()
-        val cached = uidCache[uid]
-        if (cached != null && now < cached.expiresAtMs) {
-            return cached.packages
-        }
-        val resolved = queryPackagesForUid(uid)
-        if (uidCache.size > 256) {
-            uidCache.clear()
-        }
-        val ttl = if (resolved.isNotEmpty()) UID_CACHE_TTL_MS else EMPTY_UID_CACHE_TTL_MS
-        uidCache[uid] = CachedUidPackages(resolved, now + ttl)
-        return resolved
-    }
-
-    private fun queryPackagesForUid(uid: Int): Array<String> {
-        try {
-            val pm = resolveSystemPackageManager()
-            val pkgs = pm?.getPackagesForUid(uid)
-            if (pkgs != null && pkgs.isNotEmpty()) {
-                return pkgs
-            }
-        } catch (_: Throwable) {
-            // Fall through to PackageManagerInternal
-        }
-
-        try {
-            val localServices = HookReflect.findClassOrNull("com.android.server.LocalServices", null)
-            val pmInternalClass = HookReflect.findClassOrNull(
-                "android.content.pm.PackageManagerInternal",
-                null,
-            )
-            if (localServices != null && pmInternalClass != null) {
-                val pmInternal = HookReflect.callStaticMethodExactOrNull(
-                    localServices,
-                    "getService",
-                    arrayOf(Class::class.java),
-                    pmInternalClass,
-                )
-                if (pmInternal != null) {
-                    val pkgName = HookReflect.callMethodExactOrNull(
-                        pmInternal,
-                        "getNameForUid",
-                        arrayOf(Int::class.javaPrimitiveType!!),
-                        uid,
-                    ) as? String
-                    if (!pkgName.isNullOrEmpty()) {
-                        return arrayOf(pkgName.substringBefore(':'))
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-            // Safe fallback
-        }
-
-        return emptyArray()
-    }
-
-    internal fun resolveSystemPackageManager(): PackageManager? {
-        return try {
-            val atClass = HookReflect.findClassOrNull("android.app.ActivityThread", null)
-                ?: return null
-            val app = HookReflect.callStaticZeroArgOrNull(atClass, "currentApplication") as? Application
-            val appPm = app?.packageManager
-            if (appPm != null) return appPm
-
-            val thread = HookReflect.callStaticZeroArgOrNull(atClass, "currentActivityThread")
-                ?: return null
-            val sysCtx = HookReflect.callZeroArgOrNull(thread, "getSystemContext") as? Context
-            sysCtx?.packageManager
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    fun findAllowlistedPackageForUid(uid: Int, predicate: (AppPolicy) -> Boolean): String? {
-        if (policyMap.isEmpty()) return null
-        val packages = resolvePackagesForUid(uid)
-        for (pkg in packages) {
-            val policy = policyMap[pkg]
-            if (policy != null && predicate(policy)) {
-                return pkg
-            }
-        }
-        return null
     }
 }

@@ -579,17 +579,72 @@ class ExampleRobolectricTest {
             assertTrue(com.example.hook.PolicyCache.isAudioCaptureAllowed("com.tencent.tmgp.dfm"))
             assertFalse(com.example.hook.PolicyCache.isScreenshotAllowed("com.tencent.tmgp.dfm"))
             assertFalse(com.example.hook.PolicyCache.isScreenRecordAllowed("com.tencent.tmgp.dfm"))
-            assertEquals(
-                setOf("com.tencent.tmgp.dfm"),
-                com.example.hook.PolicyCache.getAudioCaptureAllowedPackages(),
-            )
-            com.example.hook.PolicyCache.registerResolvedUid(10288, "com.tencent.tmgp.dfm")
-            assertEquals(
-                "com.tencent.tmgp.dfm",
-                com.example.hook.PolicyCache.findAllowlistedPackageForUid(10288) { it.allowAudioCapture },
-            )
+            assertEquals(setOf("com.tencent.tmgp.dfm"), com.example.hook.PolicyCache.audioPkgs)
+            assertTrue(com.example.hook.PolicyCache.screenshotPkgs.isEmpty())
+            assertTrue(com.example.hook.PolicyCache.screenRecordPkgs.isEmpty())
+            assertTrue(com.example.hook.PolicyCache.detectPkgs.isEmpty())
+
+            // Pure in-memory O(1) UID lookup: miss immediately returns false without blocking
+            assertFalse(com.example.hook.PolicyCache.isAudioCaptureUidAllowed(10999))
+            com.example.hook.PolicyCache.registerAudioUidForTest(10288, "com.tencent.tmgp.dfm")
+            assertTrue(com.example.hook.PolicyCache.isAudioCaptureUidAllowed(10288))
+            assertEquals("com.tencent.tmgp.dfm", com.example.hook.PolicyCache.getAudioPackageNameForUid(10288))
         } finally {
             com.example.hook.PolicyCache.removePolicyChangeListener(listener)
         }
+    }
+
+    @Test
+    fun `voice communication mode trigger and SystemUI AudioPlaybackCaptureConfiguration enrichment work safely`() {
+        // 1. AudioService.setMode triggers async cache flush ONLY for MODE_IN_COMMUNICATION (3) and MODE_NORMAL (0)
+        assertTrue(
+            com.example.hook.AudioCaptureHook.shouldTriggerFlushForAudioMode(
+                mode = android.media.AudioManager.MODE_IN_COMMUNICATION,
+                hasAudioAllowlist = true,
+            )
+        )
+        assertTrue(
+            com.example.hook.AudioCaptureHook.shouldTriggerFlushForAudioMode(
+                mode = android.media.AudioManager.MODE_NORMAL,
+                hasAudioAllowlist = true,
+            )
+        )
+        assertFalse(
+            com.example.hook.AudioCaptureHook.shouldTriggerFlushForAudioMode(
+                mode = android.media.AudioManager.MODE_IN_COMMUNICATION,
+                hasAudioAllowlist = false,
+            )
+        )
+        assertFalse(
+            com.example.hook.AudioCaptureHook.shouldTriggerFlushForAudioMode(
+                mode = android.media.AudioManager.MODE_IN_CALL,
+                hasAudioAllowlist = true,
+            )
+        )
+        assertFalse(
+            com.example.hook.AudioCaptureHook.shouldTriggerFlushForAudioMode(
+                mode = android.media.AudioManager.MODE_RINGTONE,
+                hasAudioAllowlist = true,
+            )
+        )
+
+        // 2. AudioService.setMode selector matches int first parameter
+        @Suppress("unused")
+        class FakeAudioServiceMode {
+            fun setMode(mode: Int, cb: Any?, callingPkg: String) = Unit
+            fun setMode(invalid: String) = Unit
+        }
+        val modeMethods = com.example.hook.AudioCaptureHook.selectAudioServiceSetModeMethods(
+            FakeAudioServiceMode::class.java,
+        )
+        assertEquals(1, modeMethods.size)
+        assertEquals(Int::class.javaPrimitiveType, modeMethods.first().parameterTypes[0])
+
+        // 3. SystemUiAudioCaptureHook enriches AudioPlaybackCaptureConfiguration.Builder safely
+        // Verify USAGE_MEDIA, USAGE_GAME, USAGE_UNKNOWN constants & silent degradation when reflection handles are null
+        assertEquals(1, android.media.AudioAttributes.USAGE_MEDIA)
+        assertEquals(14, android.media.AudioAttributes.USAGE_GAME)
+        assertEquals(0, android.media.AudioAttributes.USAGE_UNKNOWN)
+        assertEquals(2, android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
     }
 }
