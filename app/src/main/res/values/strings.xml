@@ -14,9 +14,8 @@
     <string name="status_scope_missing_title">作用域未勾选</string>
     <string name="status_missing_framework_desc">未检测到系统框架（system）生效，请在管理器中勾选后重启设备</string>
     <string name="status_running_title">运行正常</string>
-    <string name="status_running_summary_format">系统框架 %1$d/%2$d · 仅作用于 system</string>
+    <string name="status_running_summary_format">系统框架 · %1$d/%2$d 已挂载</string>
     <string name="status_summary_format">系统框架 %1$d/%2$d</string>
-    <string name="status_running_desc">仅作用于 system（系统框架），不注入第三方应用与游戏进程；默认保护所有应用，仅对白名单放行</string>
     <string name="status_detail_ready">已挂载</string>
     <string name="status_detail_waiting">待同步</string>
     <string name="status_detail_failed">未命中</string>
@@ -102,8 +101,7 @@
     <string name="about_screen_title">关于</string>
     <string name="about_navigate_back">返回</string>
     <string name="about_version_pill_format">v%1$s (%2$d) · Android 17</string>
-    <string name="about_scope_label">system (system_server)</string>
-    <string name="about_tagline">专为 Android 17（API 37）打造的轻量级 system_server 单作用域白名单策略模块。仅作用于系统框架，不注入任何第三方应用与游戏进程；默认保护所有应用，仅对白名单按需放行。</string>
+    <string name="about_tagline">按应用控制截图、录屏与音频内录策略，仅作用于系统框架。</string>
     <string name="about_github_title">项目主页（GitHub）</string>
     <string name="about_github_subtitle">github.com/LntanoMinecraft/ScreenPolicy</string>
     <string name="about_coolapk_title">开发者酷安</string>

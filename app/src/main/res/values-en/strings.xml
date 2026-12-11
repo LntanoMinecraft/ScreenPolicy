@@ -14,9 +14,8 @@
     <string name="status_scope_missing_title">Scope not selected</string>
     <string name="status_missing_framework_desc">System Framework (system) not detected; select it in manager and reboot</string>
     <string name="status_running_title">Running normally</string>
-    <string name="status_running_summary_format">Framework %1$d/%2$d · system scope only</string>
+    <string name="status_running_summary_format">System Framework · %1$d/%2$d active</string>
     <string name="status_summary_format">Framework %1$d/%2$d</string>
-    <string name="status_running_desc">Runs in system_server only without injecting third-party apps or games. All apps stay protected by default unless allowlisted.</string>
     <string name="status_detail_ready">Ready</string>
     <string name="status_detail_waiting">Pending</string>
     <string name="status_detail_failed">Missed</string>
@@ -102,8 +101,7 @@
     <string name="about_screen_title">About</string>
     <string name="about_navigate_back">Back</string>
     <string name="about_version_pill_format">v%1$s (%2$d) · Android 17</string>
-    <string name="about_scope_label">system (system_server)</string>
-    <string name="about_tagline">Lightweight system_server single-scope allowlist module for Android 17 (API 37). Never injects third-party apps or games; protects all apps by default and allows only allowlisted rules.</string>
+    <string name="about_tagline">Per-app screenshot, screen recording, and internal audio policies within system_server.</string>
     <string name="about_github_title">Project Repository (GitHub)</string>
     <string name="about_github_subtitle">github.com/LntanoMinecraft/ScreenPolicy</string>
     <string name="about_coolapk_title">Developer CoolApk</string>

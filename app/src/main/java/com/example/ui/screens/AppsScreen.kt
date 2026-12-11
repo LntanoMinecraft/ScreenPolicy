@@ -386,7 +386,7 @@ private fun ModuleStatusHeroCard(
             descriptionText = if (status.serviceConnected && !status.frameworkAlive) {
                 stringResource(R.string.status_service_syncing_desc)
             } else {
-                stringResource(R.string.status_running_desc)
+                ""
             }
         }
     }

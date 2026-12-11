@@ -284,7 +284,7 @@ class ExampleRobolectricTest {
         assertTrue(context.getString(R.string.about_github_subtitle).contains("LntanoMinecraft/ScreenPolicy"))
         assertTrue(context.getString(R.string.about_coolapk_subtitle).contains("34054336"))
         assertTrue(context.getString(R.string.about_tagline).isNotBlank())
-        assertFalse(context.getString(R.string.about_scope_label).contains("systemui", ignoreCase = true))
+        assertTrue(context.getString(R.string.status_running_summary_format, 4, 4).contains("4/4"))
     }
 
     @Test

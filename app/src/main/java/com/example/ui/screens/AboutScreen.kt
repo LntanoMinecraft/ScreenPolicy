@@ -54,7 +54,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
-import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.TabularNumericFeature
 
 object AboutLinks {
@@ -141,16 +140,6 @@ fun AboutScreen(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
                 )
             }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = stringResource(R.string.about_scope_label),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = JetBrainsMonoFamily,
-                ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
 
             Spacer(modifier = Modifier.height(14.dp))
 
