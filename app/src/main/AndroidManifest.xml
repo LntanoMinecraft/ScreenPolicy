@@ -8,7 +8,6 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
-        <package android:name="com.android.systemui" />
     </queries>
 
     <application
@@ -35,7 +34,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Dual-track telemetry provider: enforces Process.SYSTEM_UID / com.android.systemui UID check in code -->
+        <!-- Dual-track telemetry provider: enforces Process.SYSTEM_UID / self UID check in code -->
         <provider
             android:name=".provider.TelemetryContentProvider"
             android:authorities="com.lntano.screenpolicy.telemetry"

@@ -40,12 +40,9 @@ object CaptureDetectHook {
                             val uid = Binder.getCallingUid()
                             if (PolicyCache.isCaptureDetectUidAllowed(uid)) {
                                 val pkg = PolicyCache.getCaptureDetectPackageNameForUid(uid) ?: "uid:$uid"
-                                DualTrackLogger.logHit(
-                                    scope = PolicyConstants.SCOPE_SYSTEM,
-                                    tag = TAG,
-                                    packageName = pkg,
-                                    action = "blocked registerScreenCaptureObserver",
-                                )
+                                DualTrackLogger.recordHit(TAG, pkg) {
+                                    "blocked registerScreenCaptureObserver"
+                                }
                                 return@intercept null
                             }
                         } catch (t: Throwable) {
@@ -124,12 +121,7 @@ object CaptureDetectHook {
                 val uid = Binder.getCallingUid()
                 if (PolicyCache.isCaptureDetectUidAllowed(uid)) {
                     val pkg = PolicyCache.getCaptureDetectPackageNameForUid(uid) ?: "uid:$uid"
-                    DualTrackLogger.logHit(
-                        scope = PolicyConstants.SCOPE_SYSTEM,
-                        tag = TAG,
-                        packageName = pkg,
-                        action = "blocked $actionLabel",
-                    )
+                    DualTrackLogger.recordHit(TAG, pkg) { "blocked $actionLabel" }
                     return@intercept false
                 }
             } catch (t: Throwable) {

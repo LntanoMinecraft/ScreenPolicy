@@ -11,8 +11,6 @@ data class AppPolicy(
 }
 
 data class GlobalPolicyConfig(
-    val fixGameDashboardRecord: Boolean = true,
-    val autoConfirmGameDashboardRecord: Boolean = false,
     val verboseLogging: Boolean = false,
     val appPolicies: Map<String, AppPolicy> = emptyMap(),
 )
@@ -26,7 +24,6 @@ enum class HookMountState {
 enum class ModuleActivationState {
     INACTIVE,
     MISSING_FRAMEWORK,
-    MISSING_SYSTEM_UI,
     ACTIVE,
 }
 
@@ -45,13 +42,9 @@ data class PolicyStatusSummary(
     val frameworkName: String = "",
     val apiVersion: Int = 0,
     val scopeHasSystem: Boolean = false,
-    val scopeHasSystemUi: Boolean = false,
     val frameworkAlive: Boolean = false,
-    val systemUiAlive: Boolean = false,
     val frameworkReadyCount: Int = 0,
     val frameworkTotalCount: Int = 4,
-    val systemUiReadyCount: Int = 0,
-    val systemUiTotalCount: Int = 1,
     val hookEntries: List<HookStatusEntry> = emptyList(),
 )
 

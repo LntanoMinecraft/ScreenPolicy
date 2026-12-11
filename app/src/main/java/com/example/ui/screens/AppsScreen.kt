@@ -367,27 +367,8 @@ private fun ModuleStatusHeroCard(
                 R.string.status_summary_format,
                 status.frameworkReadyCount,
                 status.frameworkTotalCount,
-                status.systemUiReadyCount,
-                status.systemUiTotalCount,
             )
             descriptionText = stringResource(R.string.status_missing_framework_desc)
-        }
-
-        ModuleActivationState.MISSING_SYSTEM_UI -> {
-            containerColor = MaterialTheme.colorScheme.tertiaryContainer
-            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-            badgeBgColor = MaterialTheme.colorScheme.tertiary
-            badgeIconColor = MaterialTheme.colorScheme.onTertiary
-            statusIcon = Icons.Outlined.WarningAmber
-            titleText = stringResource(R.string.status_scope_missing_title)
-            summaryText = stringResource(
-                R.string.status_summary_format,
-                status.frameworkReadyCount,
-                status.frameworkTotalCount,
-                status.systemUiReadyCount,
-                status.systemUiTotalCount,
-            )
-            descriptionText = stringResource(R.string.status_missing_systemui_desc)
         }
 
         ModuleActivationState.ACTIVE -> {
@@ -401,13 +382,11 @@ private fun ModuleStatusHeroCard(
                 R.string.status_running_summary_format,
                 status.frameworkReadyCount,
                 status.frameworkTotalCount,
-                status.systemUiReadyCount,
-                status.systemUiTotalCount,
             )
-            descriptionText = if (status.serviceConnected && !status.frameworkAlive && !status.systemUiAlive) {
+            descriptionText = if (status.serviceConnected && !status.frameworkAlive) {
                 stringResource(R.string.status_service_syncing_desc)
             } else {
-                ""
+                stringResource(R.string.status_running_desc)
             }
         }
     }
@@ -550,7 +529,6 @@ private fun HookStatusMiniRow(
         PolicyConstants.HOOK_SCREEN_RECORD -> stringResource(R.string.policy_screen_record_title)
         PolicyConstants.HOOK_AUDIO_CAPTURE -> stringResource(R.string.policy_audio_capture_title)
         PolicyConstants.HOOK_CAPTURE_DETECT -> stringResource(R.string.policy_capture_detect_title)
-        PolicyConstants.HOOK_GAME_DASHBOARD -> stringResource(R.string.policy_game_dashboard_title)
         else -> entry.key
     }
     val stateText = when (entry.state) {

@@ -7,8 +7,6 @@ object PolicyConstants {
     const val UI_PREFS_NAME = "ui_appearance"
 
     const val PREF_KEY_CONFIG_JSON = "config_json"
-    const val PREF_KEY_FIX_GAME_DASHBOARD = "fix_game_dashboard_record"
-    const val PREF_KEY_AUTO_CONFIRM_GAME_DASHBOARD = "auto_confirm_game_dashboard_record"
     const val PREF_KEY_VERBOSE_LOGGING = "verbose_logging"
 
     const val PREF_UI_THEME_MODE = "theme_mode"
@@ -17,13 +15,11 @@ object PolicyConstants {
 
     /** Modern Xposed API 102 virtual package name for system_server. */
     const val SCOPE_SYSTEM = "system"
-    const val SCOPE_SYSTEMUI = "com.android.systemui"
 
     const val HOOK_SCREENSHOT = "screenshot_capture"
     const val HOOK_SCREEN_RECORD = "screen_record"
     const val HOOK_AUDIO_CAPTURE = "audio_capture"
     const val HOOK_CAPTURE_DETECT = "capture_detect"
-    const val HOOK_GAME_DASHBOARD = "game_dashboard"
 
     const val PROVIDER_AUTHORITY = "com.lntano.screenpolicy.telemetry"
     const val PROVIDER_URI_STRING = "content://$PROVIDER_AUTHORITY"

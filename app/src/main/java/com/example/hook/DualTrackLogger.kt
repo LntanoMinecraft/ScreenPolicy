@@ -13,24 +13,29 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Zero-boot-IPC dual-track telemetry logger for system_server and SystemUI (libxposed API 102).
+ * Zero-stutter, zero-hot-path-IPC dual-track telemetry logger for system_server (libxposed API 102).
  *
- * - Track 1: Immediately writes concise markers via XposedModule.log(...) (zero Binder IPC).
- * - Track 2: Stores startup mount statuses and timing summaries purely in memory (< 1ms) during
- *   boot, then flushes them asynchronously to TelemetryContentProvider ONLY after a 28-second
- *   boot-stabilization window on a single MIN_PRIORITY daemon thread.
- * - Direct-boot / locked-user safe: checks UserManager.isUserUnlocked and retries at most once
- *   (after 20s) before failing silently — never blocks system threads and never loops infinitely.
+ * Performance guarantees:
+ * 1. Hot-path allowlist hits NEVER perform ContentProvider IPC, Broadcasts, file I/O, or
+ *    synchronous app process wakeups.
+ * 2. Hit counters use lock-free nested `ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicLong>>`
+ *    keyed by `(hookName, packageName)` — zero locks and zero string concatenation on hot paths.
+ * 3. Verbose logging defaults to OFF (`false`). Even when enabled, XposedModule.log emission is
+ *    strictly throttled per `(hookName, packageName)` to a >= 10-second window.
+ * 4. Background ContentProvider reporting runs exclusively on a single `MIN_PRIORITY` daemon
+ *    thread after a 28s boot-stabilization delay and on a >= 30-second periodic batch schedule,
+ *    strictly gated by `UserManager.isUserUnlocked() == true`.
  */
 object DualTrackLogger {
     private const val LOG_TAG = "ScreenPolicy"
-    private const val ERROR_THROTTLE_MS = 60_000L
-    private const val HIT_THROTTLE_MS = 5_000L
+    internal const val ERROR_THROTTLE_MS = 60_000L
+    internal const val HIT_THROTTLE_MS = 10_000L
+    internal const val PERIODIC_FLUSH_INTERVAL_MS = 30_000L
     private const val MAX_PENDING_REPORTS = 48
     private const val BOOT_IPC_DELAY_MS = 28_000L
-    private const val SINGLE_RETRY_DELAY_MS = 20_000L
 
     private val providerUri: Uri by lazy { Uri.parse(PolicyConstants.PROVIDER_URI_STRING) }
 
@@ -55,13 +60,17 @@ object DualTrackLogger {
     )
 
     private val hookStatusMemory = ConcurrentHashMap<String, HookStatusRecord>()
-    private val errorCooldowns = ConcurrentHashMap<String, Long>()
-    private val hitCooldowns = ConcurrentHashMap<String, Long>()
-    private val pendingQueue = ConcurrentLinkedQueue<PendingCall>()
+    private val errorCooldowns = ConcurrentHashMap<String, AtomicLong>()
 
+    // Lock-free nested maps keyed by (hookName -> (packageName -> AtomicLong)) to eliminate
+    // string concatenation and allocation on high-frequency hot paths.
+    private val hitCounters = ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicLong>>()
+    private val hitLogLastElapsedMs = ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicLong>>()
+    private val totalPendingHits = AtomicLong(0L)
+
+    private val pendingQueue = ConcurrentLinkedQueue<PendingCall>()
     private val initialFlushScheduled = AtomicBoolean(false)
     private val bootIpcReady = AtomicBoolean(false)
-    private val singleRetryUsed = AtomicBoolean(false)
 
     @Volatile
     private var moduleRef: XposedModule? = null
@@ -76,9 +85,6 @@ object DualTrackLogger {
     fun attachContext(context: Context?) {
         if (context == null) return
         appContextRef = context.applicationContext ?: context
-        if (bootIpcReady.get() && !pendingQueue.isEmpty()) {
-            scheduleImmediateFlush()
-        }
     }
 
     /**
@@ -105,11 +111,11 @@ object DualTrackLogger {
             putString(PolicyConstants.EXTRA_DETAIL, detail)
             putLong(PolicyConstants.EXTRA_TIMESTAMP, nowMs)
         }
-        enqueueOrFlush(PolicyConstants.METHOD_REPORT_STATUS, extras)
+        enqueuePending(PolicyConstants.METHOD_REPORT_STATUS, extras)
     }
 
     /**
-     * Records startup mount timing summary (e.g. "SystemUI hook ready in 4ms (deferred)").
+     * Records startup mount timing summary purely in memory for deferred boot flush.
      */
     fun recordStartupSummary(scope: String, message: String) {
         safeModuleLog(Log.INFO, "[$scope][Startup] $message")
@@ -120,23 +126,24 @@ object DualTrackLogger {
             putString(PolicyConstants.EXTRA_MESSAGE, message)
             putLong(PolicyConstants.EXTRA_TIMESTAMP, System.currentTimeMillis())
         }
-        enqueueOrFlush(PolicyConstants.METHOD_REPORT_LOG, extras)
+        enqueuePending(PolicyConstants.METHOD_REPORT_LOG, extras)
     }
 
     /**
-     * Schedules the first ContentProvider flush after boot stabilization (>= 15-28s).
-     * Guarantees zero ContentProvider IPC during Android's 10-second process start window.
+     * Schedules the first ContentProvider flush after boot stabilization (>= 28s) and starts
+     * a >= 30s periodic background batch flush on the single MIN_PRIORITY daemon thread.
      */
     fun scheduleDeferredBootFlush(delayMs: Long = BOOT_IPC_DELAY_MS) {
         val effectiveDelay = delayMs.coerceAtLeast(15_000L)
         if (!initialFlushScheduled.compareAndSet(false, true)) return
         try {
-            scheduler.schedule(
+            scheduler.scheduleWithFixedDelay(
                 {
                     bootIpcReady.set(true)
-                    flushAllSafely(allowRetry = true)
+                    flushBatchSafely()
                 },
                 effectiveDelay,
+                PERIODIC_FLUSH_INTERVAL_MS,
                 TimeUnit.MILLISECONDS,
             )
         } catch (_: Throwable) {
@@ -147,9 +154,9 @@ object DualTrackLogger {
     fun logError(scope: String, tag: String, errorKey: String, throwable: Throwable) {
         val now = SystemClock.elapsedRealtime()
         val dedupeKey = "$scope:$tag:$errorKey"
-        val prev = errorCooldowns[dedupeKey]
-        if (prev != null && now - prev < ERROR_THROTTLE_MS) return
-        errorCooldowns[dedupeKey] = now
+        val slot = errorCooldowns.computeIfAbsent(dedupeKey) { AtomicLong(-ERROR_THROTTLE_MS) }
+        val prev = slot.get()
+        if (now - prev < ERROR_THROTTLE_MS || !slot.compareAndSet(prev, now)) return
 
         val msg = "${throwable.javaClass.simpleName}: ${throwable.message ?: errorKey}"
         safeModuleLog(Log.ERROR, "[$scope][$tag] ERROR ($errorKey): $msg", throwable)
@@ -161,104 +168,170 @@ object DualTrackLogger {
             putString(PolicyConstants.EXTRA_MESSAGE, "$errorKey -> $msg")
             putLong(PolicyConstants.EXTRA_TIMESTAMP, System.currentTimeMillis())
         }
-        enqueueOrFlush(PolicyConstants.METHOD_REPORT_LOG, extras)
+        enqueuePending(PolicyConstants.METHOD_REPORT_LOG, extras)
     }
 
-    fun logHit(scope: String, tag: String, packageName: String, action: String) {
+    /**
+     * Lock-free, zero-IPC, zero-string-allocation hot-path hit recorder.
+     *
+     * - Increments an in-memory `AtomicLong` counter for `(hookName, packageName)` without locks.
+     * - When `verboseLogging` is `false` (default): returns immediately with zero string allocation,
+     *   zero logging, and zero IPC.
+     * - When `verboseLogging` is `true`: emits at most one `XposedModule.log` entry per
+     *   `(hookName, packageName)` every >= 10 seconds, and lets the >= 30s background timer batch
+     *   aggregated hit counts to `TelemetryContentProvider`.
+     */
+    inline fun recordHit(
+        hookName: String,
+        packageName: String,
+        actionProvider: () -> String = { "allowed" },
+    ) {
+        incrementHitCounter(hookName, packageName)
         if (!PolicyCache.isVerboseEnabled()) return
         val now = SystemClock.elapsedRealtime()
-        val key = "$scope:$tag:$packageName:$action"
-        val prev = hitCooldowns[key]
-        if (prev != null && now - prev < HIT_THROTTLE_MS) return
-        hitCooldowns[key] = now
-
-        val msg = "$packageName -> $action"
-        safeModuleLog(Log.INFO, "[$scope][$tag] HIT: $msg")
-
-        val extras = Bundle().apply {
-            putString(PolicyConstants.EXTRA_SCOPE, scope)
-            putString(PolicyConstants.EXTRA_LEVEL, "HIT")
-            putString(PolicyConstants.EXTRA_TAG, tag)
-            putString(PolicyConstants.EXTRA_MESSAGE, msg)
-            putLong(PolicyConstants.EXTRA_TIMESTAMP, System.currentTimeMillis())
+        if (tryAcquireHitLogSlot(hookName, packageName, now)) {
+            emitThrottledVerboseHit(hookName, packageName, actionProvider())
         }
-        enqueueOrFlush(PolicyConstants.METHOD_REPORT_LOG, extras)
+    }
+
+    @PublishedApi
+    internal fun incrementHitCounter(hookName: String, packageName: String): Long {
+        val pkgMap = hitCounters[hookName] ?: hitCounters.computeIfAbsent(hookName) {
+            ConcurrentHashMap()
+        }
+        val counter = pkgMap[packageName] ?: pkgMap.computeIfAbsent(packageName) {
+            AtomicLong(0L)
+        }
+        totalPendingHits.incrementAndGet()
+        return counter.incrementAndGet()
+    }
+
+    @PublishedApi
+    internal fun tryAcquireHitLogSlot(
+        hookName: String,
+        packageName: String,
+        nowElapsedMs: Long,
+    ): Boolean {
+        val pkgMap = hitLogLastElapsedMs[hookName] ?: hitLogLastElapsedMs.computeIfAbsent(hookName) {
+            ConcurrentHashMap()
+        }
+        val lastSlot = pkgMap[packageName] ?: pkgMap.computeIfAbsent(packageName) {
+            AtomicLong(Long.MIN_VALUE / 2)
+        }
+        val prev = lastSlot.get()
+        if (nowElapsedMs - prev < HIT_THROTTLE_MS) {
+            return false
+        }
+        return lastSlot.compareAndSet(prev, nowElapsedMs)
+    }
+
+    @PublishedApi
+    internal fun emitThrottledVerboseHit(hookName: String, packageName: String, action: String) {
+        safeModuleLog(
+            Log.INFO,
+            "[${PolicyConstants.SCOPE_SYSTEM}][$hookName] HIT: $packageName -> $action",
+        )
+    }
+
+    /**
+     * Atomically drains all accumulated lock-free hit counts for batched >= 30s background reporting.
+     */
+    internal fun drainAggregatedHits(): Map<String, Long> {
+        if (totalPendingHits.getAndSet(0L) == 0L) return emptyMap()
+        val drained = LinkedHashMap<String, Long>()
+        for ((hookName, pkgMap) in hitCounters) {
+            for ((pkg, counter) in pkgMap) {
+                val delta = counter.getAndSet(0L)
+                if (delta > 0L) {
+                    drained["$hookName/$pkg"] = delta
+                }
+            }
+        }
+        return drained
+    }
+
+    internal fun resetCountersForTest() {
+        hitCounters.clear()
+        hitLogLastElapsedMs.clear()
+        totalPendingHits.set(0L)
+        errorCooldowns.clear()
     }
 
     fun snapshotHookStatusCount(): Int = hookStatusMemory.size
 
-    private fun enqueueOrFlush(method: String, extras: Bundle) {
+    private fun enqueuePending(method: String, extras: Bundle) {
         if (pendingQueue.size >= MAX_PENDING_REPORTS) {
             pendingQueue.poll()
         }
         pendingQueue.offer(PendingCall(method, extras))
-
-        if (bootIpcReady.get()) {
-            scheduleImmediateFlush()
-        }
     }
 
-    private fun scheduleImmediateFlush() {
+    /**
+     * Runs exclusively on the single MIN_PRIORITY background scheduler thread (>= 30s period).
+     * Never wakes up the app process when idle or while the device is locked.
+     */
+    private fun flushBatchSafely() {
         try {
-            scheduler.execute {
-                flushAllSafely(allowRetry = false)
-            }
-        } catch (_: Throwable) {
-        }
-    }
+            val hasPendingItems = !pendingQueue.isEmpty()
+            val verbose = PolicyCache.isVerboseEnabled()
+            val hasHitDeltas = totalPendingHits.get() > 0L
 
-    private fun flushAllSafely(allowRetry: Boolean) {
-        try {
-            val ctx = resolveContext()
-            if (ctx == null || !isUserUnlocked(ctx)) {
-                if (allowRetry) scheduleSingleRetry()
+            if (!hasPendingItems && (!verbose || !hasHitDeltas)) {
+                // Keep memory bounded if verbose logging is off
+                if (!verbose && hasHitDeltas) {
+                    drainAggregatedHits()
+                }
                 return
             }
 
-            val drained = ArrayList<PendingCall>()
+            val ctx = resolveContext() ?: return
+            if (!isUserUnlocked(ctx)) {
+                return
+            }
+
+            // 1. Flush pending startup mount statuses and throttled error reports
+            val drainedCalls = ArrayList<PendingCall>()
             while (true) {
                 val item = pendingQueue.poll() ?: break
-                drained.add(item)
+                drainedCalls.add(item)
             }
-            if (drained.isEmpty()) return
-
-            var anyFailed = false
-            for (item in drained) {
+            for (item in drainedCalls) {
                 val ok = dispatchToProvider(ctx, item.method, item.extras)
-                if (!ok) {
-                    anyFailed = true
-                    if (allowRetry && !singleRetryUsed.get() && pendingQueue.size < MAX_PENDING_REPORTS) {
-                        pendingQueue.offer(item)
-                    }
+                if (!ok && pendingQueue.size < MAX_PENDING_REPORTS) {
+                    // Re-queue for the next 30s cycle if provider is temporarily unavailable
+                    pendingQueue.offer(item)
                 }
             }
 
-            if (anyFailed && allowRetry) {
-                scheduleSingleRetry()
+            // 2. Batch all accumulated allowlist hit counts into ONE single IPC call per >= 30s window
+            if (verbose && hasHitDeltas) {
+                val aggregated = drainAggregatedHits()
+                if (aggregated.isNotEmpty()) {
+                    val summary = aggregated.entries
+                        .sortedByDescending { it.value }
+                        .take(16)
+                        .joinToString(", ") { (k, count) -> "$k×$count" }
+                    val extras = Bundle().apply {
+                        putString(PolicyConstants.EXTRA_SCOPE, PolicyConstants.SCOPE_SYSTEM)
+                        putString(PolicyConstants.EXTRA_LEVEL, "HIT")
+                        putString(PolicyConstants.EXTRA_TAG, "Batch")
+                        putString(PolicyConstants.EXTRA_MESSAGE, summary)
+                        putLong(PolicyConstants.EXTRA_TIMESTAMP, System.currentTimeMillis())
+                    }
+                    dispatchToProvider(ctx, PolicyConstants.METHOD_REPORT_LOG, extras)
+                }
             }
         } catch (_: Throwable) {
             // Completely isolate telemetry failures
         }
     }
 
-    private fun scheduleSingleRetry() {
-        if (!singleRetryUsed.compareAndSet(false, true)) return
-        try {
-            scheduler.schedule(
-                { flushAllSafely(allowRetry = false) },
-                SINGLE_RETRY_DELAY_MS,
-                TimeUnit.MILLISECONDS,
-            )
-        } catch (_: Throwable) {
-        }
-    }
-
     private fun isUserUnlocked(ctx: Context): Boolean {
         return try {
             val um = ctx.getSystemService(UserManager::class.java)
-            um?.isUserUnlocked ?: true
+            um?.isUserUnlocked ?: false
         } catch (_: Throwable) {
-            true
+            false
         }
     }
 

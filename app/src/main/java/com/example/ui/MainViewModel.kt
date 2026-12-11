@@ -153,7 +153,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PolicyConstants.HOOK_SCREEN_RECORD,
             PolicyConstants.HOOK_AUDIO_CAPTURE,
             PolicyConstants.HOOK_CAPTURE_DETECT,
-            PolicyConstants.HOOK_GAME_DASHBOARD,
         )
         val entries = orderedKeys.mapNotNull { key ->
             val raw = statusMap[key] ?: return@mapNotNull null
@@ -167,23 +166,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val frameworkEntries = entries.filter {
             it.scope == PolicyConstants.SCOPE_SYSTEM || it.scope == "android"
         }
-        val systemUiEntries = entries.filter { it.scope == PolicyConstants.SCOPE_SYSTEMUI }
 
         val frameworkAlive = frameworkEntries.any { it.state != HookMountState.WAITING }
-        val systemUiAlive = systemUiEntries.any { it.state != HookMountState.WAITING }
-
         val frameworkReady = frameworkEntries.count { it.state == HookMountState.READY }
-        val systemUiReady = systemUiEntries.count { it.state == HookMountState.READY }
 
         val effectiveFrameworkActive = frameworkAlive || (serviceState.connected && serviceState.hasSystemScope)
-        val effectiveSystemUiActive = systemUiAlive || (serviceState.connected && serviceState.hasSystemUiScope)
 
         val activationState = when {
-            effectiveFrameworkActive && effectiveSystemUiActive ->
-                com.example.model.ModuleActivationState.ACTIVE
-            effectiveFrameworkActive && !effectiveSystemUiActive ->
-                com.example.model.ModuleActivationState.MISSING_SYSTEM_UI
-            !effectiveFrameworkActive && effectiveSystemUiActive ->
+            effectiveFrameworkActive -> com.example.model.ModuleActivationState.ACTIVE
+            serviceState.connected && !serviceState.hasSystemScope ->
                 com.example.model.ModuleActivationState.MISSING_FRAMEWORK
             else -> com.example.model.ModuleActivationState.INACTIVE
         }
@@ -194,13 +185,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             frameworkName = serviceState.frameworkName,
             apiVersion = serviceState.apiVersion,
             scopeHasSystem = serviceState.hasSystemScope,
-            scopeHasSystemUi = serviceState.hasSystemUiScope,
             frameworkAlive = frameworkAlive,
-            systemUiAlive = systemUiAlive,
             frameworkReadyCount = frameworkReady,
             frameworkTotalCount = 4,
-            systemUiReadyCount = systemUiReady,
-            systemUiTotalCount = 1,
             hookEntries = entries,
         )
     }
@@ -316,18 +303,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(apps = listOf(newEntry) + state.apps)
         }
         return newEntry
-    }
-
-    fun setFixGameDashboardRecord(enabled: Boolean) {
-        val next = _uiState.value.config.copy(fixGameDashboardRecord = enabled)
-        repository.saveGlobalPolicyConfig(next)
-        _uiState.update { it.copy(config = next) }
-    }
-
-    fun setAutoConfirmGameDashboardRecord(enabled: Boolean) {
-        val next = _uiState.value.config.copy(autoConfirmGameDashboardRecord = enabled)
-        repository.saveGlobalPolicyConfig(next)
-        _uiState.update { it.copy(config = next) }
     }
 
     fun setVerboseLogging(enabled: Boolean) {

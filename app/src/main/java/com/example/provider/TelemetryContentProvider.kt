@@ -2,7 +2,6 @@ package com.example.provider
 
 import android.content.ContentProvider
 import android.content.ContentValues
-import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
@@ -12,9 +11,9 @@ import com.example.data.PolicyConstants
 import com.example.model.LogLevel
 
 /**
- * Lightweight IPC endpoint for Track 2 dual-track logging and startup mount status reporting.
- * Strictly enforces caller UID verification: only Process.SYSTEM_UID (1000), com.android.systemui,
- * and self-process calls are accepted.
+ * Lightweight IPC endpoint for batched dual-track logging and startup mount status reporting.
+ * Strictly enforces caller UID verification: only Process.SYSTEM_UID (1000) and self-process
+ * calls are accepted.
  */
 class TelemetryContentProvider : ContentProvider() {
 
@@ -26,15 +25,14 @@ class TelemetryContentProvider : ContentProvider() {
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val ctx = context ?: throw SecurityException("Provider context unavailable")
         val callingUid = Binder.getCallingUid()
-        if (!isAuthorizedCaller(ctx, callingUid)) {
+        if (!isAuthorizedCaller(callingUid)) {
             throw SecurityException("Unauthorized caller UID: $callingUid")
         }
 
         val timestamp = extras?.getLong(PolicyConstants.EXTRA_TIMESTAMP, System.currentTimeMillis())
             ?: System.currentTimeMillis()
-        val rawScope = extras?.getString(PolicyConstants.EXTRA_SCOPE)
-            ?: if (callingUid == Process.SYSTEM_UID) PolicyConstants.SCOPE_SYSTEM else PolicyConstants.SCOPE_SYSTEMUI
-        val scope = if (rawScope == "android") PolicyConstants.SCOPE_SYSTEM else rawScope
+        val rawScope = extras?.getString(PolicyConstants.EXTRA_SCOPE) ?: PolicyConstants.SCOPE_SYSTEM
+        val scope = if (rawScope == "android" || rawScope.isBlank()) PolicyConstants.SCOPE_SYSTEM else rawScope
 
         when (method) {
             PolicyConstants.METHOD_REPORT_STATUS -> {
@@ -81,20 +79,8 @@ class TelemetryContentProvider : ContentProvider() {
         return Bundle().apply { putBoolean("ok", true) }
     }
 
-    private fun isAuthorizedCaller(ctx: android.content.Context, callingUid: Int): Boolean {
-        if (callingUid == Process.SYSTEM_UID || callingUid == Process.myUid()) {
-            return true
-        }
-        val systemUiUid = runCatching {
-            ctx.packageManager.getPackageUid(PolicyConstants.SCOPE_SYSTEMUI, 0)
-        }.getOrElse { -1 }
-        if (systemUiUid > 0 && callingUid == systemUiUid) {
-            return true
-        }
-        val packages = runCatching {
-            ctx.packageManager.getPackagesForUid(callingUid)
-        }.getOrNull()
-        return packages?.any { it == PolicyConstants.SCOPE_SYSTEMUI } == true
+    private fun isAuthorizedCaller(callingUid: Int): Boolean {
+        return callingUid == Process.SYSTEM_UID || callingUid == Process.myUid()
     }
 
     override fun query(

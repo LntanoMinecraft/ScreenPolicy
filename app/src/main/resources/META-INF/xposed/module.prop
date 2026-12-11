@@ -1,3 +1,4 @@
 minApiVersion=102
 targetApiVersion=102
 staticScope=true
+description=Lightweight Android 17 system_server allowlist module for screenshot, screen recording, internal audio, and capture detection

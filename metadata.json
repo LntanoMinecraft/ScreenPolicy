@@ -1,6 +1,6 @@
 {
   "name": "录屏策略",
-  "description": "Android 17 录屏与音频捕获策略管理模块，支持按应用白名单独立控制画面限制、音频内录与录屏检测，并提供系统界面游戏侧边栏录屏修复。",
+  "description": "专为 Android 17（API 37）打造的轻量级 system_server 单作用域白名单策略模块，按应用独立控制截图限制、录屏限制、音频内录与录屏状态检测。",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

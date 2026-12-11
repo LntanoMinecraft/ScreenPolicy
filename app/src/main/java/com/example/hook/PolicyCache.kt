@@ -10,7 +10,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Lock-free, zero-IPC, zero-reflection runtime policy cache for system_server and SystemUI.
+ * Lock-free, zero-IPC, zero-reflection runtime policy cache for system_server.
  *
  * Performance contract:
  * - Splits allowlisted packages into 4 independent immutable `@Volatile Set<String>` snapshots
@@ -58,14 +58,6 @@ object PolicyCache {
     }
 
     @Volatile
-    var fixGameDashboardRecord: Boolean = true
-        private set
-
-    @Volatile
-    var autoConfirmGameDashboardRecord: Boolean = false
-        private set
-
-    @Volatile
     var verboseLogging: Boolean = false
         private set
 
@@ -92,14 +84,6 @@ object PolicyCache {
         val raw = prefs.getString(PolicyConstants.PREF_KEY_CONFIG_JSON, null)
         val config = runCatching { PolicyJsonCodec.decode(raw) }.getOrDefault(
             com.example.model.GlobalPolicyConfig()
-        )
-        fixGameDashboardRecord = prefs.getBoolean(
-            PolicyConstants.PREF_KEY_FIX_GAME_DASHBOARD,
-            config.fixGameDashboardRecord,
-        )
-        autoConfirmGameDashboardRecord = prefs.getBoolean(
-            PolicyConstants.PREF_KEY_AUTO_CONFIRM_GAME_DASHBOARD,
-            config.autoConfirmGameDashboardRecord,
         )
         verboseLogging = prefs.getBoolean(
             PolicyConstants.PREF_KEY_VERBOSE_LOGGING,
@@ -252,14 +236,6 @@ object PolicyCache {
             detectAllowedUids[uid] = true
             detectUidToPackage[uid] = packageName
         }
-    }
-
-    fun isGameDashboardFixEnabled(): Boolean {
-        return fixGameDashboardRecord
-    }
-
-    fun isGameDashboardAutoConfirmEnabled(): Boolean {
-        return fixGameDashboardRecord && autoConfirmGameDashboardRecord
     }
 
     fun isVerboseEnabled(): Boolean {

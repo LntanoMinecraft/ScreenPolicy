@@ -1,27 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">ScreenPolicy</string>
-    <string name="module_description">Android 17 screen and audio capture policy manager</string>
+    <string name="module_description">Lightweight Android 17 system_server allowlist policy module</string>
 
     <!-- Navigation -->
     <string name="nav_apps">Apps</string>
     <string name="nav_logs">Logs</string>
     <string name="nav_settings">Settings</string>
 
-    <!-- 3-State Activation Status -->
+    <!-- Single-Scope Activation Status -->
     <string name="status_inactive_title">Module not active</string>
-    <string name="status_inactive_desc">Enable this app in manager, select System Framework and System UI, then reboot</string>
-    <string name="status_scope_missing_title">Incomplete scope</string>
-    <string name="status_missing_framework_desc">System Framework not detected; allowlist policies are unavailable</string>
-    <string name="status_missing_systemui_desc">System UI not detected; Game Dashboard recording fix is unavailable</string>
+    <string name="status_inactive_desc">Enable this module in manager, select System Framework (system) only, then reboot</string>
+    <string name="status_scope_missing_title">Scope not selected</string>
+    <string name="status_missing_framework_desc">System Framework (system) not detected; select it in manager and reboot</string>
     <string name="status_running_title">Running normally</string>
-    <string name="status_running_summary_format">Active · Framework %1$d/%2$d · SystemUI %3$d/%4$d</string>
-    <string name="status_summary_format">Framework %1$d/%2$d · SystemUI %3$d/%4$d</string>
+    <string name="status_running_summary_format">Framework %1$d/%2$d · system scope only</string>
+    <string name="status_summary_format">Framework %1$d/%2$d</string>
+    <string name="status_running_desc">Runs in system_server only without injecting third-party apps or games. All apps stay protected by default unless allowlisted.</string>
     <string name="status_detail_ready">Ready</string>
     <string name="status_detail_waiting">Pending</string>
     <string name="status_detail_failed">Missed</string>
     <string name="status_framework_badge_format">%1$s · API %2$d</string>
-    <string name="status_service_syncing_desc">Framework service connected; waiting for deferred hook sync</string>
+    <string name="status_service_syncing_desc">Framework service connected; waiting for system_server hook sync</string>
 
     <!-- Policy Labels -->
     <string name="policy_screenshot_title">Screenshots</string>
@@ -32,10 +32,6 @@
     <string name="policy_audio_capture_desc">Allow internal app audio capture</string>
     <string name="policy_capture_detect_title">Capture detection</string>
     <string name="policy_capture_detect_desc">Suppress screenshot and recording callbacks</string>
-    <string name="policy_game_dashboard_title">Game Dashboard high-quality recording</string>
-    <string name="policy_game_dashboard_desc">Fix Game Dashboard auth; high-bitrate recording creates larger files</string>
-    <string name="policy_game_dashboard_auto_confirm_title">Auto-confirm Game Dashboard</string>
-    <string name="policy_game_dashboard_auto_confirm_desc">Skip capture dialog and record entire screen</string>
 
     <!-- Apps Screen -->
     <string name="search_apps_placeholder">Search app name or package</string>
@@ -69,10 +65,9 @@
     <string name="logs_refresh">Refresh logs</string>
 
     <!-- Settings Screen -->
-    <string name="settings_group_systemui">System UI</string>
     <string name="settings_group_debug">Diagnostics</string>
     <string name="settings_verbose_log_title">Verbose logs</string>
-    <string name="settings_verbose_log_desc">Log allowlist matches for troubleshooting</string>
+    <string name="settings_verbose_log_desc">Off by default; logs throttled allowlist matches (10s window) for troubleshooting</string>
     <string name="settings_group_appearance">Appearance</string>
     <string name="settings_theme_mode">Theme mode</string>
     <string name="theme_system">System</string>
@@ -95,7 +90,7 @@
     <string name="palette_slate_graphite">Graphite</string>
     <string name="settings_group_backup">Configuration</string>
     <string name="settings_export_title">Export config</string>
-    <string name="settings_export_desc">Back up allowlist and global policies as JSON</string>
+    <string name="settings_export_desc">Back up app allowlist and logging config as JSON</string>
     <string name="settings_import_title">Import config</string>
     <string name="settings_import_desc">Restore from a JSON backup file</string>
     <string name="snackbar_export_success">Config exported</string>
@@ -107,11 +102,10 @@
     <string name="about_screen_title">About</string>
     <string name="about_navigate_back">Back</string>
     <string name="about_version_pill_format">v%1$s (%2$d) · Android 17</string>
-    <string name="about_scope_label">system · com.android.systemui</string>
+    <string name="about_scope_label">system (system_server)</string>
+    <string name="about_tagline">Lightweight system_server single-scope allowlist module for Android 17 (API 37). Never injects third-party apps or games; protects all apps by default and allows only allowlisted rules.</string>
     <string name="about_github_title">Project Repository (GitHub)</string>
     <string name="about_github_subtitle">github.com/LntanoMinecraft/ScreenPolicy</string>
     <string name="about_coolapk_title">Developer CoolApk</string>
     <string name="about_coolapk_subtitle">CoolApk · UID 34054336</string>
-    <string name="settings_about_version_format">Version %1$s (%2$d) · Android 17</string>
-    <string name="settings_about_scope">Scope: system · com.android.systemui</string>
 </resources>

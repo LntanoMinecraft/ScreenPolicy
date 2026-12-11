@@ -301,12 +301,9 @@ object ScreenshotHook {
         if (matchedPackages.isEmpty()) return
 
         field.setBoolean(captureArgs, true)
-        DualTrackLogger.logHit(
-            scope = PolicyConstants.SCOPE_SYSTEM,
-            tag = TAG,
-            packageName = matchedPackages.first(),
-            action = "$sourceAction -> mCaptureSecureLayers=true",
-        )
+        DualTrackLogger.recordHit(TAG, matchedPackages.first()) {
+            "$sourceAction -> mCaptureSecureLayers=true"
+        }
     }
 
     private fun collectSafeScreenshotPackagesOnDisplay(

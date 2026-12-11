@@ -18,9 +18,6 @@ data class XposedServiceState(
 ) {
     val hasSystemScope: Boolean
         get() = scopes.contains(PolicyConstants.SCOPE_SYSTEM) || scopes.contains("android")
-
-    val hasSystemUiScope: Boolean
-        get() = scopes.contains(PolicyConstants.SCOPE_SYSTEMUI)
 }
 
 /**
@@ -106,22 +103,12 @@ object XposedServiceBridge {
                 val config = PolicyJsonCodec.decode(localJson)
                 remote.edit()
                     .putString(PolicyConstants.PREF_KEY_CONFIG_JSON, PolicyJsonCodec.encode(config))
-                    .putBoolean(PolicyConstants.PREF_KEY_FIX_GAME_DASHBOARD, config.fixGameDashboardRecord)
-                    .putBoolean(
-                        PolicyConstants.PREF_KEY_AUTO_CONFIRM_GAME_DASHBOARD,
-                        config.autoConfirmGameDashboardRecord,
-                    )
                     .putBoolean(PolicyConstants.PREF_KEY_VERBOSE_LOGGING, config.verboseLogging)
                     .apply()
             } else if (!remoteJson.isNullOrBlank() && remoteJson != localJson) {
                 val config = PolicyJsonCodec.decode(remoteJson)
                 local.edit()
                     .putString(PolicyConstants.PREF_KEY_CONFIG_JSON, PolicyJsonCodec.encode(config))
-                    .putBoolean(PolicyConstants.PREF_KEY_FIX_GAME_DASHBOARD, config.fixGameDashboardRecord)
-                    .putBoolean(
-                        PolicyConstants.PREF_KEY_AUTO_CONFIRM_GAME_DASHBOARD,
-                        config.autoConfirmGameDashboardRecord,
-                    )
                     .putBoolean(PolicyConstants.PREF_KEY_VERBOSE_LOGGING, config.verboseLogging)
                     .apply()
             }

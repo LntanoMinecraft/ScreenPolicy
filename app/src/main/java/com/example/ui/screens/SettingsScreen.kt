@@ -36,12 +36,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.ColorLens
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -88,8 +86,6 @@ import com.example.ui.theme.previewColorsForPalette
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
-    onFixGameDashboardChange: (Boolean) -> Unit,
-    onAutoConfirmGameDashboardChange: (Boolean) -> Unit,
     onVerboseLoggingChange: (Boolean) -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onLanguageChange: (AppLanguage) -> Unit,
@@ -137,33 +133,6 @@ fun SettingsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomContentPadding),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            item(key = "header_systemui") {
-                SectionHeader(title = stringResource(R.string.settings_group_systemui))
-            }
-            item(key = "fix_game_dashboard") {
-                ExpressiveSwitchRow(
-                    title = stringResource(R.string.policy_game_dashboard_title),
-                    subtitle = stringResource(R.string.policy_game_dashboard_desc),
-                    leadingIcon = Icons.Outlined.SportsEsports,
-                    checked = uiState.config.fixGameDashboardRecord,
-                    onCheckedChange = onFixGameDashboardChange,
-                    shape = expressiveGroupItemShape(0, 2),
-                    tag = "switch_game_dashboard_fix",
-                )
-            }
-            item(key = "auto_confirm_game_dashboard") {
-                ExpressiveSwitchRow(
-                    title = stringResource(R.string.policy_game_dashboard_auto_confirm_title),
-                    subtitle = stringResource(R.string.policy_game_dashboard_auto_confirm_desc),
-                    leadingIcon = Icons.Outlined.Bolt,
-                    checked = uiState.config.autoConfirmGameDashboardRecord,
-                    enabled = uiState.config.fixGameDashboardRecord,
-                    onCheckedChange = onAutoConfirmGameDashboardChange,
-                    shape = expressiveGroupItemShape(1, 2),
-                    tag = "switch_game_dashboard_auto_confirm",
-                )
-            }
-
             item(key = "header_debug") {
                 SectionHeader(title = stringResource(R.string.settings_group_debug))
             }

@@ -3,20 +3,20 @@ package com.example.data
 import com.example.model.AppPolicy
 import com.example.model.GlobalPolicyConfig
 import org.json.JSONObject
-
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
  * Pure org.json codec shared between the app UI (SAF import/export, SharedPreferences)
- * and the system_server / SystemUI runtime cache.
- * Backward-compatible with legacy `disableSecure` configs on decode.
+ * and the system_server runtime cache.
+ *
+ * Unknown/deprecated keys (such as legacy `fixGameDashboardRecord` and
+ * `autoConfirmGameDashboardRecord` from v1/v2.0 backups) are silently ignored on decode
+ * and strict backup import; legacy `disableSecure` is mapped to screenshot + screen record.
  */
 object PolicyJsonCodec {
     private const val FIELD_VERSION = "version"
-    private const val FIELD_FIX_GAME_DASHBOARD = "fixGameDashboardRecord"
-    private const val FIELD_AUTO_CONFIRM_GAME_DASHBOARD = "autoConfirmGameDashboardRecord"
     private const val FIELD_VERBOSE_LOGGING = "verboseLogging"
     private const val FIELD_APPS = "apps"
     private const val FIELD_ALLOW_SCREENSHOT = "allowScreenshot"
@@ -35,8 +35,6 @@ object PolicyJsonCodec {
     fun encode(config: GlobalPolicyConfig, prettyIndent: Int = 0): String {
         val root = JSONObject().apply {
             put(FIELD_VERSION, SCHEMA_VERSION)
-            put(FIELD_FIX_GAME_DASHBOARD, config.fixGameDashboardRecord)
-            put(FIELD_AUTO_CONFIRM_GAME_DASHBOARD, config.autoConfirmGameDashboardRecord)
             put(FIELD_VERBOSE_LOGGING, config.verboseLogging)
 
             val appsObj = JSONObject()
@@ -64,8 +62,6 @@ object PolicyJsonCodec {
     fun decode(rawJson: String?): GlobalPolicyConfig {
         if (rawJson.isNullOrBlank()) return GlobalPolicyConfig()
         val root = JSONObject(rawJson)
-        val fixGameDashboard = root.optBoolean(FIELD_FIX_GAME_DASHBOARD, true)
-        val autoConfirmGameDashboard = root.optBoolean(FIELD_AUTO_CONFIRM_GAME_DASHBOARD, false)
         val verboseLogging = root.optBoolean(FIELD_VERBOSE_LOGGING, false)
         val appsObj = root.optJSONObject(FIELD_APPS)
 
@@ -89,17 +85,17 @@ object PolicyJsonCodec {
             }
         }
         return GlobalPolicyConfig(
-            fixGameDashboardRecord = fixGameDashboard,
-            autoConfirmGameDashboardRecord = autoConfirmGameDashboard,
             verboseLogging = verboseLogging,
             appPolicies = result,
         )
     }
 
     /**
-     * Strictly validates an imported backup JSON file against the ScreenPolicy schema.
+     * Strictly validates an imported backup JSON file against the ScreenPolicy schema while
+     * silently ignoring unknown/deprecated keys (e.g. legacy `fixGameDashboardRecord` and
+     * `autoConfirmGameDashboardRecord` from older exports).
      * Throws IllegalArgumentException on corrupted JSON, unsupported version, missing required
-     * sections, or mismatched field types so existing user configuration is never overwritten.
+     * sections, or mismatched types on active fields so existing user config is never overwritten.
      */
     fun decodeBackupStrict(rawJson: String?): GlobalPolicyConfig {
         val trimmed = rawJson?.trim().orEmpty()
@@ -113,11 +109,12 @@ object PolicyJsonCodec {
             throw IllegalArgumentException("Malformed JSON syntax", t)
         }
 
-        val rawVersion = root.opt(FIELD_VERSION)
+        val rawVersion: Any? = root.opt(FIELD_VERSION)
         val version = when (rawVersion) {
             is Int -> rawVersion
             is Long -> rawVersion.toInt()
-            else -> throw IllegalArgumentException("Missing or invalid schema version")
+            null -> throw IllegalArgumentException("Missing schema version")
+            else -> throw IllegalArgumentException("Invalid schema version")
         }
         if (version !in 1..SCHEMA_VERSION) {
             throw IllegalArgumentException("Unsupported schema version: $version")
@@ -127,9 +124,6 @@ object PolicyJsonCodec {
         val appsObj = rawApps as? JSONObject
             ?: throw IllegalArgumentException("Missing or invalid 'apps' object")
 
-        val fixGameDashboard = readStrictBoolean(root, FIELD_FIX_GAME_DASHBOARD, defaultValue = true)
-        val autoConfirmGameDashboard =
-            readStrictBoolean(root, FIELD_AUTO_CONFIRM_GAME_DASHBOARD, defaultValue = false)
         val verboseLogging = readStrictBoolean(root, FIELD_VERBOSE_LOGGING, defaultValue = false)
 
         val result = linkedMapOf<String, AppPolicy>()
@@ -156,8 +150,6 @@ object PolicyJsonCodec {
         }
 
         return GlobalPolicyConfig(
-            fixGameDashboardRecord = fixGameDashboard,
-            autoConfirmGameDashboardRecord = autoConfirmGameDashboard,
             verboseLogging = verboseLogging,
             appPolicies = result,
         )

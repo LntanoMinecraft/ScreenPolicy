@@ -164,17 +164,11 @@ object TelemetryStore {
             key = PolicyConstants.HOOK_CAPTURE_DETECT,
             scope = PolicyConstants.SCOPE_SYSTEM,
         ),
-        PolicyConstants.HOOK_GAME_DASHBOARD to HookStatusEntry(
-            key = PolicyConstants.HOOK_GAME_DASHBOARD,
-            scope = PolicyConstants.SCOPE_SYSTEMUI,
-        ),
     )
 
     private fun normalizeScope(raw: String?): String {
         return when (raw) {
-            "android", PolicyConstants.SCOPE_SYSTEM -> PolicyConstants.SCOPE_SYSTEM
-            PolicyConstants.SCOPE_SYSTEMUI -> PolicyConstants.SCOPE_SYSTEMUI
-            null, "" -> PolicyConstants.SCOPE_SYSTEM
+            "android", PolicyConstants.SCOPE_SYSTEM, null, "" -> PolicyConstants.SCOPE_SYSTEM
             else -> raw
         }
     }
